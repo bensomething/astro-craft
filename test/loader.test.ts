@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CraftGraphQLError, createCraftClient } from '../src/client.js';
-import { craftLoader } from '../src/loader.js';
+import { buildSchema, craftLoader } from '../src/loader.js';
 
 function entry(id: number, site = 'default') {
   return {
@@ -75,6 +75,24 @@ describe('craftLoader', () => {
     await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], fetch: fakeCraft([entry(1), other]).fetch }).load(ctx);
     expect([...data.keys()]).toEqual(['1']);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('icon_Entry (1)'));
+  });
+
+  it('skips nested entries unless asked for them', async () => {
+    // A Matrix block: no section, as it belongs to a field on its owner.
+    const block = { ...entry(2), __typename: 'quote_Entry', typeHandle: 'quote', sectionHandle: null, uri: null };
+    const all = [entry(1), block] as ReturnType<typeof entry>[];
+
+    const skipping = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft(all).fetch }).load(skipping.ctx);
+    expect([...skipping.data.keys()]).toEqual(['1']);
+    expect(skipping.logger.info).toHaveBeenLastCalledWith(
+      'Loaded 1 entries from Craft (1 changed, 0 removed, 1 nested entries skipped)',
+    );
+
+    const including = fakeContext();
+    await craftLoader({ endpoint: 'x', includeNested: true, fetch: fakeCraft(all).fetch }).load(including.ctx);
+    expect([...including.data.keys()]).toEqual(['1', '2']);
+    expect(buildSchema().safeParse(block).success).toBe(true);
   });
 
   it('keys entries by site when loading several sites', async () => {

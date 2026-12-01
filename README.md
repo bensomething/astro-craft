@@ -120,6 +120,7 @@ Craft's preview token goes to the GraphQL API in an `X-Craft-Token` header, whic
 | `query` | none | Extra GraphQL selection for fields you write by hand |
 | `orderBy` | `elements.id ASC` | Ordering used while paging |
 | `pageSize` | `100` | Entries per request |
+| `includeNested` | `false` | Also load nested entries (Matrix blocks). They have no section, so they only appear when `section` isn't set, and their `sectionHandle` is `null` |
 | `getId` | entry ID | Custom store key |
 
 Without `entryTypes`, each entry has the base fields (`id`, `uid`, `title`, `slug`, `uri`, `url`, `typeHandle`, `sectionHandle`, `siteHandle`, `siteId`, `postDate`, `dateUpdated`) plus whatever `query` selects, unvalidated.

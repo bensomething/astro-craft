@@ -30,6 +30,12 @@ export interface CraftLoaderOptions extends Partial<CraftClientOptions> {
   orderBy?: string;
   /** Entries fetched per request. Default 100. */
   pageSize?: number;
+  /**
+   * Also load nested entries (Matrix blocks and other entries owned by a field). They have no
+   * section, so they only turn up when no `section` is given. Default false: they're loaded as
+   * part of the entry that owns them.
+   */
+  includeNested?: boolean;
   /** Store key for an entry. Default: the entry ID, prefixed with the site handle when loading several sites. */
   getId?: (entry: CraftEntryData) => string;
 }
@@ -43,7 +49,8 @@ export const baseEntrySchema = z.object({
   uri: z.string().nullable(),
   url: z.string().nullable(),
   typeHandle: z.string(),
-  sectionHandle: z.string(),
+  // Null for nested entries (Matrix blocks), which belong to a field, not a section.
+  sectionHandle: z.string().nullable(),
   siteHandle: z.string(),
   siteId: z.number().int(),
   postDate: z.string().nullable(),
@@ -131,12 +138,17 @@ export function craftLoader<const T extends readonly CraftEntryType[] = []>(
       // other type in the same section are skipped, not failed, and reported once.
       const known = options.entryTypes?.length ? new Set(options.entryTypes.map((t) => t.typeName)) : null;
       const skipped = new Map<string, number>();
+      let nested = 0;
 
       const seen = new Set<string>();
       let changed = 0;
       for (let offset = 0; ; offset += pageSize) {
         const { entries } = await client<{ entries: CraftEntryData[] }>(query, { ...variables, offset });
         for (const entry of entries) {
+          if (entry.sectionHandle === null && !options.includeNested) {
+            nested++;
+            continue;
+          }
           if (known && !known.has(entry.__typename)) {
             skipped.set(entry.__typename, (skipped.get(entry.__typename) ?? 0) + 1);
             continue;
@@ -160,7 +172,8 @@ export function craftLoader<const T extends readonly CraftEntryType[] = []>(
         const list = [...skipped].map(([name, n]) => `${name} (${n})`).join(', ');
         logger.warn(`Skipped entries of types not in entryTypes: ${list}. Add them to entryTypes to load them.`);
       }
-      logger.info(`Loaded ${seen.size} entries from Craft (${changed} changed, ${removed} removed)`);
+      const extra = nested ? `, ${nested} nested entries skipped` : '';
+      logger.info(`Loaded ${seen.size} entries from Craft (${changed} changed, ${removed} removed${extra})`);
     },
   };
 }
