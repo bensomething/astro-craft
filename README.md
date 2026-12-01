@@ -107,6 +107,22 @@ Use `id={canonicalId}` rather than `uri={uri}`: a draft that changes the slug ha
 
 Craft's preview token goes to the GraphQL API in an `X-Craft-Token` header, which keeps it out of URLs and logs. If you changed Craft's `tokenParam`, pass the same name as `tokenParam`.
 
+## Hosting
+
+The same steps on Netlify, Vercel and Cloudflare:
+
+1. **Add the adapter**, for the Live Preview route: `npx astro add netlify`, `npx astro add vercel` or `npx astro add cloudflare`. Without a preview route, you don't need one.
+2. **Set the GraphQL variables** in the host's environment variables, so builds can read them:
+   - **Netlify:** Site configuration → Environment variables
+   - **Vercel:** Project Settings → Environment Variables
+   - **Cloudflare:** the Worker's Settings → Build → Variables and secrets
+
+   `CRAFT_GRAPHQL_ENDPOINT` is your Craft site's GraphQL URL, and `CRAFT_GRAPHQL_TOKEN` the token [Rocket](https://github.com/bensomething/craft-rocket) (or Craft's GraphQL settings) gives you.
+3. **Rebuild when content changes.** Create a deploy hook with the host and add it in Rocket's settings, which link to each host's guide.
+4. **Point Live Preview at the site.** Set Rocket's Preview URL to `https://your-site/preview`.
+
+Astro replaces `import.meta.env` values when it builds, so the preview route in [Live Preview](#live-preview) gets the variables from the build, which works on every host. To read the token at run time instead, so it isn't in the built server code, declare it as a secret with [`astro:env`](https://docs.astro.build/en/guides/environment-variables/#type-safe-environment-variables) and pass it as `token`.
+
 ## Loader options
 
 | Option | Default | |
