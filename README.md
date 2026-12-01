@@ -3,6 +3,7 @@
 Load Craft CMS entries into Astro content collections, with types generated from your Craft field layouts.
 
 - **Content loader** for Astro's Content Layer. Pages through Craft's GraphQL API, only rewrites entries that changed, and removes ones deleted in Craft.
+- **Live Preview helper.** Loads the draft Craft is previewing, in the same shape as a collection entry.
 - **Type generator.** Reads Craft's GraphQL schema and writes, for each entry type, a GraphQL fragment and a Zod schema for the same fields. The query and the types come from one place, so they can't drift apart.
 
 Works with Craft 4 and 5. Nothing is installed in Craft: you need a GraphQL schema and a token.
@@ -68,6 +69,43 @@ const news = await getCollection('news');
   data.__typename === 'news_Entry' ? <h2>{data.title}</h2> : <h3>{data.title}</h3>
 )}
 ```
+
+## Live Preview
+
+Collections are built ahead of time, so drafts need a route that renders on request. You need an [adapter](https://docs.astro.build/en/guides/on-demand-rendering/) for this.
+
+`src/pages/preview.astro`:
+
+```astro
+---
+export const prerender = false;
+import { getCraftPreview } from '@bensomething/astro-craft';
+import { entryTypes } from '../craft.generated';
+import Article from '../components/Article.astro';
+
+const preview = await getCraftPreview(Astro.request, {
+  endpoint: import.meta.env.CRAFT_GRAPHQL_ENDPOINT,
+  token: import.meta.env.CRAFT_GRAPHQL_TOKEN,
+  entryTypes: Object.values(entryTypes),
+});
+if (!preview) return Astro.redirect('/');
+
+Astro.response.headers.set('Cache-Control', 'private, no-store');
+---
+<Article entry={preview.entry} />
+```
+
+`preview.entry` has the same shape as a collection entry's `data`, so the same components render both. `preview.canonicalId` is the entry being previewed (`entry.id` is the draft's own ID), and `preview.isLivePreview` is true inside Craft's Live Preview pane.
+
+In Craft, add a preview target to each section (**Settings → Sections → Preview Targets**):
+
+```
+https://example.com/preview?id={canonicalId}&site={site.handle}
+```
+
+Use `id={canonicalId}` rather than `uri={uri}`: a draft that changes the slug has a URI the published entry doesn't, so it can't be found by URI. `getCraftPreview` returns `null` when the request has no preview token. It throws a `CraftPreviewError` when the token has expired or the entry can't be found.
+
+Craft's preview token goes to the GraphQL API in an `X-Craft-Token` header, which keeps it out of URLs and logs. If you changed Craft's `tokenParam`, pass the same name as `tokenParam`.
 
 ## Loader options
 
