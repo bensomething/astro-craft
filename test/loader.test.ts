@@ -1,0 +1,119 @@
+import { describe, expect, it, vi } from 'vitest';
+import { CraftGraphQLError, createCraftClient } from '../src/client.js';
+import { craftLoader } from '../src/loader.js';
+
+function entry(id: number, site = 'default') {
+  return {
+    __typename: 'news_Entry', id: String(id), uid: `uid-${id}`, title: `Entry ${id}`, slug: `entry-${id}`,
+    uri: `news/entry-${id}`, url: null, typeHandle: 'news', sectionHandle: 'news', siteHandle: site, siteId: 1,
+    postDate: null, dateUpdated: '2026-12-01T00:00:00+00:00',
+  };
+}
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+/** A fake Craft that serves `all` in pages, honouring limit/offset. */
+function fakeCraft(all: ReturnType<typeof entry>[]) {
+  const calls: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body);
+    const { limit, offset } = body.variables;
+    return jsonResponse({ data: { entries: all.slice(offset, offset + limit) } });
+  });
+  return { fetch: fetch as unknown as typeof globalThis.fetch, calls };
+}
+
+function fakeContext() {
+  const data = new Map<string, { id: string; data: Record<string, unknown>; digest?: string }>();
+  const store = {
+    set: (e: { id: string; data: Record<string, unknown>; digest?: string }) => {
+      const prev = data.get(e.id);
+      if (prev && prev.digest === e.digest) return false;
+      data.set(e.id, e);
+      return true;
+    },
+    keys: () => [...data.keys()],
+    delete: (id: string) => void data.delete(id),
+  };
+  const logger = { info: vi.fn(), warn: vi.fn() };
+  const ctx = {
+    store,
+    logger,
+    parseData: async ({ data: d }: { data: Record<string, unknown> }) => d,
+    generateDigest: (d: unknown) => JSON.stringify(d),
+  };
+  return { ctx: ctx as never, data, logger };
+}
+
+describe('craftLoader', () => {
+  it('pages through every entry', async () => {
+    const craft = fakeCraft(Array.from({ length: 5 }, (_, i) => entry(i + 1)));
+    const { ctx, data } = fakeContext();
+    await craftLoader({ endpoint: 'https://cms.test/api', section: 'news', pageSize: 2, fetch: craft.fetch }).load(ctx);
+    expect([...data.keys()]).toEqual(['1', '2', '3', '4', '5']);
+    expect(craft.calls.map((c) => c.variables.offset)).toEqual([0, 2, 4]);
+    expect(craft.calls[0]!.variables.section).toEqual(['news']);
+    expect(craft.calls[0]!.query).toContain('entries(limit: $limit, offset: $offset, orderBy: $orderBy, section: $section)');
+  });
+
+  it('removes entries that are gone from Craft and skips unchanged ones', async () => {
+    const all = [entry(1), entry(2), entry(3)];
+    const { ctx, data, logger } = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft(all).fetch }).load(ctx);
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft([all[0]!, all[2]!]).fetch }).load(ctx);
+    expect([...data.keys()]).toEqual(['1', '3']);
+    expect(logger.info).toHaveBeenLastCalledWith('Loaded 2 entries from Craft (0 changed, 1 removed)');
+  });
+
+  it('skips entry types it was not given, and says so', async () => {
+    const other = { ...entry(2), __typename: 'icon_Entry' };
+    const { ctx, data, logger } = fakeContext();
+    const newsEntry = { typeName: 'news_Entry', fragment: '', fields: (await import('astro/zod')).z.object({}) };
+    await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], fetch: fakeCraft([entry(1), other]).fetch }).load(ctx);
+    expect([...data.keys()]).toEqual(['1']);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('icon_Entry (1)'));
+  });
+
+  it('keys entries by site when loading several sites', async () => {
+    const { ctx, data } = fakeContext();
+    await craftLoader({ endpoint: 'x', site: '*', fetch: fakeCraft([entry(1), entry(1, 'fr')]).fetch }).load(ctx);
+    expect([...data.keys()]).toEqual(['default:1', 'fr:1']);
+  });
+
+  it('sends the token as a bearer header', async () => {
+    const craft = fakeCraft([]);
+    const { ctx } = fakeContext();
+    await craftLoader({ endpoint: 'x', token: 'secret', fetch: craft.fetch }).load(ctx);
+    const init = (craft.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1] as RequestInit;
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer secret');
+  });
+
+  it('fails clearly without an endpoint', async () => {
+    const { ctx } = fakeContext();
+    const before = process.env.CRAFT_GRAPHQL_ENDPOINT;
+    delete process.env.CRAFT_GRAPHQL_ENDPOINT;
+    await expect(craftLoader({}).load(ctx)).rejects.toThrow(/needs an endpoint/);
+    if (before !== undefined) process.env.CRAFT_GRAPHQL_ENDPOINT = before;
+  });
+});
+
+describe('createCraftClient', () => {
+  it('throws GraphQL errors with the first message', async () => {
+    const fetch = async () =>
+      jsonResponse({ errors: [{ message: 'String cannot represent value' }, { message: 'other' }] });
+    const query = createCraftClient({ endpoint: 'x', fetch: fetch as never });
+    await expect(query('{ ping }')).rejects.toThrow('Craft GraphQL error: String cannot represent value (and 1 more)');
+  });
+
+  it('explains an HTML 404', async () => {
+    const fetch = async () => new Response('<!doctype html>404', { status: 404 });
+    const query = createCraftClient({ endpoint: 'https://cms.test/api', fetch: fetch as never });
+    const error = await query('{ ping }').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CraftGraphQLError);
+    expect((error as CraftGraphQLError).status).toBe(404);
+    expect((error as Error).message).toMatch(/non-JSON body/);
+  });
+});

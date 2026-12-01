@@ -1,0 +1,90 @@
+import { fileURLToPath } from 'node:url';
+import { parse, validate, type GraphQLSchema } from 'graphql';
+import { z } from 'astro/zod';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { describeEntryTypes, generateModule, loadSchema } from '../src/generate/index.js';
+import { buildEntriesQuery, buildSchema, type CraftEntryType } from '../src/loader.js';
+
+// Printed from the plugins.test sandbox with `php craft graphql/print-schema --token=...`.
+const fixture = fileURLToPath(new URL('./fixtures/plugins-sandbox.graphql', import.meta.url));
+
+let schema: GraphQLSchema;
+beforeAll(async () => {
+  schema = await loadSchema({ file: fixture });
+});
+
+/** Turn generated Zod source into a live schema, the way the generated module would. */
+function toEntryType(t: { typeName: string; fragment: string; schema: string }): CraftEntryType {
+  return { typeName: t.typeName, fragment: t.fragment, fields: new Function('z', `return ${t.schema}`)(z) };
+}
+
+describe('describeEntryTypes', () => {
+  it('finds every entry type', () => {
+    const names = describeEntryTypes(schema).map((t) => t.typeName);
+    expect(names).toContain('artist_Entry');
+    expect(names).toContain('scribeMatrix_Entry');
+    expect(names).toHaveLength(11);
+  });
+
+  it('gives asset relations a fixed selection', () => {
+    const artist = describeEntryTypes(schema, { include: ['artist'] })[0]!;
+    expect(artist.fragment).toContain('image { id uid title slug uri url kind filename alt width height mimeType }');
+  });
+
+  it('selects Matrix blocks through EntryInterface so they keep their type handle', () => {
+    const example = describeEntryTypes(schema, { include: ['example'] })[0]!;
+    expect(example.fragment).toMatch(/matrixTest \{ __typename \.\.\. on EntryInterface \{ [^}]*typeHandle/);
+  });
+
+  it('leaves out excluded fields', () => {
+    const artist = describeEntryTypes(schema, { include: ['artist_Entry'], excludeFields: ['socialImage'] })[0]!;
+    expect(artist.fragment).not.toContain('socialImage');
+    expect(artist.fragment).toContain('colour');
+  });
+
+  it('produces Zod source that evaluates', () => {
+    for (const t of describeEntryTypes(schema)) {
+      expect(() => toEntryType(t)).not.toThrow();
+    }
+  });
+});
+
+describe('generated fragments', () => {
+  it('build a query that is valid against the Craft schema', () => {
+    const entryTypes = describeEntryTypes(schema).map(toEntryType);
+    const query = buildEntriesQuery({ section: 'artists', site: '*', entryTypes });
+    expect(validate(schema, parse(query))).toEqual([]);
+  });
+
+  it('build a valid query with no entry types', () => {
+    expect(validate(schema, parse(buildEntriesQuery({})))).toEqual([]);
+  });
+});
+
+describe('generateModule', () => {
+  it('writes one export per entry type plus an index', () => {
+    const code = generateModule(schema, { include: ['artist', 'home'] });
+    expect(code).toContain("import { z } from 'astro/zod';");
+    expect(code).toContain('export const artistEntry = {');
+    expect(code).toContain('export const homeEntry = {');
+    expect(code).toContain('export const entryTypes = {\n  artistEntry,\n  homeEntry,\n} as const;');
+  });
+});
+
+describe('buildSchema', () => {
+  it('discriminates entry types on __typename', () => {
+    const [artist, home] = describeEntryTypes(schema, { include: ['artist', 'home'] }).map(toEntryType);
+    const collection = buildSchema([artist!, home!]);
+    const base = {
+      id: '1', uid: 'u', title: 'T', slug: 's', uri: null, url: null, typeHandle: 'artist',
+      sectionHandle: 'artists', siteHandle: 'default', siteId: 1, postDate: null, dateUpdated: null,
+    };
+    const artistFields = {
+      image: [], colour: '#fff', socialImage: null, icons: null, iconTabler: null, awesome: null, namecheck: null,
+    };
+    expect(collection.safeParse({ ...base, __typename: 'artist_Entry', ...artistFields }).success).toBe(true);
+    // An artist missing its fields fails; a home entry needs home's fields, not artist's.
+    expect(collection.safeParse({ ...base, __typename: 'artist_Entry' }).success).toBe(false);
+    expect(collection.safeParse({ ...base, __typename: 'home_Entry', ...artistFields }).success).toBe(false);
+  });
+});

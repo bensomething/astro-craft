@@ -1,0 +1,49 @@
+{
+  "name": "@bensomething/astro-craft",
+  "version": "0.1.0",
+  "description": "Astro content loader and type generator for headless Craft CMS",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "astro",
+    "astro-loader",
+    "craft",
+    "craftcms",
+    "headless",
+    "graphql"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "astro-craft": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "tsup && tsc -p tsconfig.build.json",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "astro": "^5.0.0 || ^6.0.0 || ^7.0.0"
+  },
+  "dependencies": {
+    "graphql": "^16.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "astro": "^7.4.13",
+    "tsup": "^9.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
