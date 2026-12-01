@@ -94,7 +94,11 @@ export async function loadSchema(source: SchemaSource): Promise<GraphQLSchema> {
     return buildSchema(sdl, { assumeValidSDL: true });
   }
   const query = createCraftClient(source);
-  const data = await query<IntrospectionQuery>(getIntrospectionQuery({ descriptions: false }));
+  // Craft caches GraphQL responses by query text, and only drops them when project config
+  // changes. A plugin update that changes a field's GraphQL type doesn't, so a repeated
+  // introspection query can return the old schema. A unique comment makes every run a cache miss.
+  const cacheBuster = `\n# astro-craft ${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const data = await query<IntrospectionQuery>(getIntrospectionQuery({ descriptions: false }) + cacheBuster);
   return buildClientSchema(data);
 }
 

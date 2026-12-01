@@ -61,6 +61,22 @@ describe('generated fragments', () => {
   });
 });
 
+describe('loadSchema from an endpoint', () => {
+  it('sends different query text each time, so Craft never serves a cached schema', async () => {
+    const { introspectionFromSchema } = await import('graphql');
+    const sent: string[] = [];
+    const fetch = async (_url: unknown, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)).query);
+      return new Response(JSON.stringify({ data: introspectionFromSchema(schema) }), { status: 200 });
+    };
+    const loaded = await loadSchema({ endpoint: 'https://cms.test/api', fetch: fetch as never });
+    await loadSchema({ endpoint: 'https://cms.test/api', fetch: fetch as never });
+    expect(loaded.getType('artist_Entry')).toBeDefined();
+    expect(sent[0]).not.toBe(sent[1]);
+    expect(sent[0]).toContain('__schema');
+  });
+});
+
 describe('generateModule', () => {
   it('writes one export per entry type plus an index', () => {
     const code = generateModule(schema, { include: ['artist', 'home'] });
