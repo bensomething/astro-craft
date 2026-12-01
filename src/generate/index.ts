@@ -12,6 +12,7 @@ import {
   isScalarType,
   isUnionType,
   type GraphQLField,
+  type GraphQLInterfaceType,
   type GraphQLNamedType,
   type GraphQLObjectType,
   type GraphQLOutputType,
@@ -65,8 +66,6 @@ const SCALARS: Record<string, string> = {
   QueryArgument: 'z.union([z.string(), z.number(), z.boolean()])',
 };
 
-const MAX_DEPTH = 3;
-
 export interface GeneratedEntryType {
   /** GraphQL type name, e.g. `news_Entry`. */
   typeName: string;
@@ -117,26 +116,26 @@ export function describeEntryTypes(schema: GraphQLSchema, options: GenerateOptio
         'in Craft, open GraphQL → Schemas and give it read access to the sections you need.',
     );
   }
-  const baseFields = new Set(Object.keys(entryInterface.getFields()));
   const include = options.include?.length ? new Set(options.include) : null;
-  const exclude = new Set(options.excludeFields ?? []);
+  const ctx: Context = {
+    baseFields: new Set(Object.keys(entryInterface.getFields())),
+    exclude: new Set(options.excludeFields ?? []),
+    conflicts: new Map(),
+    objectDepth: 1,
+    blockStack: [],
+  };
+  // Worked out over the whole schema, not just the included types, so a field's key doesn't
+  // change depending on which types you generate.
+  ctx.conflicts = findConflicts(findEntryTypes(schema), ctx);
 
   return findEntryTypes(schema)
     .filter((type) => !include || include.has(type.name) || include.has(handleFromTypeName(type.name)))
     .map((type) => {
-      const custom = Object.values(type.getFields()).filter((f) => !baseFields.has(f.name) && !exclude.has(f.name) && isSelectable(f));
-      const fragment: string[] = [];
-      const shape: string[] = [];
-      for (const field of custom) {
-        const built = buildField(field, 1);
-        if (!built) continue;
-        fragment.push(built.selection);
-        shape.push(`${safeKey(field.name)}: ${built.zod}`);
-      }
+      const { selection, shape } = customFields(type, ctx);
       return {
         typeName: type.name,
         exportName: exportNameFor(type.name),
-        fragment: fragment.join(' '),
+        fragment: selection.join(' '),
         schema: shape.length ? `z.object({\n    ${shape.join(',\n    ')},\n  })` : 'z.object({})',
       };
     });
@@ -172,77 +171,163 @@ export function generateModule(schema: GraphQLSchema, options: GenerateOptions =
 
 // ---------------------------------------------------------------------------
 
+/** How far plain objects (link fields, tables, CKEditor values) are followed inside one field. */
+const MAX_OBJECT_DEPTH = 3;
+/** How many levels of Matrix-in-Matrix get their block fields selected. */
+const MAX_BLOCK_DEPTH = 3;
+
+interface Context {
+  /** Fields every entry has, from EntryInterface. Left out of the custom fields. */
+  baseFields: Set<string>;
+  exclude: Set<string>;
+  /** Field handles that mean different GraphQL types on different entry types, mapped to the type that keeps the plain name. */
+  conflicts: Map<string, string>;
+  objectDepth: number;
+  /** Entry types currently being expanded as Matrix blocks, to stop self-nesting Matrix fields recursing forever. */
+  blockStack: string[];
+}
+
+interface Parts {
+  selection: string[];
+  shape: string[];
+}
+
 interface BuiltField {
   selection: string;
   zod: string;
 }
 
-function buildField(field: GraphQLField<unknown, unknown>, depth: number): BuiltField | null {
-  const named = getNamedType(field.type);
-  const zodInner = zodFor(named, depth);
-  if (!zodInner) return null;
-  const zod = wrapZod(field.type, zodInner.zod);
-  const selection = zodInner.selection ? `${field.name} { ${zodInner.selection} }` : field.name;
-  return { selection, zod };
+/**
+ * GraphQL rejects a query where one response key has two different types, which happens when two
+ * entry types (or two Matrix block types) each have a field with the same handle but a different
+ * field type. Find those handles. The first entry type, alphabetically, keeps the plain name.
+ */
+function findConflicts(types: GraphQLObjectType[], ctx: Context): Map<string, string> {
+  const first = new Map<string, string>();
+  const conflicting = new Set<string>();
+  for (const type of types) {
+    for (const field of Object.values(type.getFields())) {
+      if (ctx.baseFields.has(field.name)) continue;
+      const signature = String(field.type);
+      const seen = first.get(field.name);
+      if (seen === undefined) first.set(field.name, signature);
+      else if (seen !== signature) conflicting.add(field.name);
+    }
+  }
+  return new Map([...conflicting].map((name) => [name, first.get(name)!]));
+}
+
+/** The custom fields of one entry type: everything not on EntryInterface. */
+function customFields(type: GraphQLObjectType, ctx: Context): Parts {
+  const parts: Parts = { selection: [], shape: [] };
+  for (const field of Object.values(type.getFields())) {
+    if (ctx.baseFields.has(field.name) || ctx.exclude.has(field.name) || !isSelectable(field)) continue;
+    const built = buildField(field, { ...ctx, objectDepth: 1 });
+    if (!built) continue;
+    const canonical = ctx.conflicts.get(field.name);
+    const key =
+      canonical !== undefined && canonical !== String(field.type) ? `${field.name}_${keyPart(type.name)}` : field.name;
+    parts.selection.push(key === field.name ? built.selection : `${key}: ${built.selection}`);
+    parts.shape.push(`${safeKey(key)}: ${built.zod}`);
+  }
+  return parts;
+}
+
+function buildField(field: GraphQLField<unknown, unknown>, ctx: Context): BuiltField | null {
+  const inner = zodFor(getNamedType(field.type), ctx);
+  if (!inner) return null;
+  return {
+    selection: inner.selection ? `${field.name} { ${inner.selection} }` : field.name,
+    zod: wrapZod(field.type, inner.zod),
+  };
 }
 
 /** Zod and sub-selection for a named type, or null if it can't be selected. */
-function zodFor(type: GraphQLNamedType, depth: number): { zod: string; selection?: string } | null {
+function zodFor(type: GraphQLNamedType, ctx: Context): { zod: string; selection?: string } | null {
   if (isScalarType(type)) return { zod: SCALARS[type.name] ?? 'z.unknown()' };
   if (isEnumType(type)) {
     const values = type.getValues().map((v) => JSON.stringify(v.name));
     return { zod: values.length ? `z.enum([${values.join(', ')}])` : 'z.string()' };
   }
-
   if (isInterfaceType(type) || isObjectType(type)) {
-    const fields = type.getFields();
-    const isElement =
-      ELEMENT_INTERFACES.has(type.name) ||
-      (isObjectType(type) && type.getInterfaces().some((i) => ELEMENT_INTERFACES.has(i.name)));
-
-    const picked = isElement
-      ? ELEMENT_RELATION_FIELDS.map((n) => fields[n]).filter((f): f is GraphQLField<unknown, unknown> => !!f)
-      : depth < MAX_DEPTH
-        ? Object.values(fields)
-        : [];
-
-    const parts: BuiltField[] = [];
-    const shape: string[] = [];
-    for (const f of picked) {
-      if (!isSelectable(f)) continue;
-      // Element relations only take scalars, so nested relations don't fan out.
-      if (isElement && !isLeaf(getNamedType(f.type))) continue;
-      const built = buildField(f, depth + 1);
-      if (!built) continue;
-      parts.push(built);
-      shape.push(`${safeKey(f.name)}: ${built.zod}`);
-    }
-    if (!parts.length) return null;
-    return {
-      zod: `z.object({ ${shape.join(', ')} })`,
-      selection: parts.map((p) => p.selection).join(' '),
-    };
+    const parts = objectParts(type, ctx);
+    if (!parts) return null;
+    return { zod: `z.object({ ${parts.shape.join(', ')} })`, selection: parts.selection.join(' ') };
   }
-
-  if (isUnionType(type)) {
-    // Matrix fields are unions of entry types. Select the shared element fields through the
-    // common interface, so every block at least carries its id, type and title.
-    const members = type.getTypes();
-    const shared = [...ELEMENT_INTERFACES].find(
-      (name) => members.length > 0 && members.every((m) => m.getInterfaces().some((i) => i.name === name)),
-    );
-    const iface = shared ? members[0]!.getInterfaces().find((i) => i.name === shared) : undefined;
-    const inner = iface ? zodFor(iface, depth) : null;
-    if (iface && inner?.selection) {
-      return {
-        zod: inner.zod.replace(/^z\.object\(\{ /, 'z.object({ __typename: z.string(), '),
-        selection: `__typename ... on ${iface.name} { ${inner.selection} }`,
-      };
-    }
-    return { zod: 'z.object({ __typename: z.string() })', selection: '__typename' };
-  }
-
+  if (isUnionType(type)) return unionFor(type.getTypes(), ctx);
   return null;
+}
+
+function isElementType(type: GraphQLObjectType | GraphQLInterfaceType): boolean {
+  return (
+    ELEMENT_INTERFACES.has(type.name) ||
+    (isObjectType(type) && type.getInterfaces().some((i) => ELEMENT_INTERFACES.has(i.name)))
+  );
+}
+
+/** Fields of an object or interface. Elements get a fixed set of scalars; other objects are followed a few levels. */
+function objectParts(type: GraphQLObjectType | GraphQLInterfaceType, ctx: Context): Parts | null {
+  const fields = type.getFields();
+  const isElement = isElementType(type);
+  const picked = isElement
+    ? ELEMENT_RELATION_FIELDS.map((n) => fields[n]).filter((f): f is GraphQLField<unknown, unknown> => !!f)
+    : ctx.objectDepth < MAX_OBJECT_DEPTH
+      ? Object.values(fields)
+      : [];
+
+  const parts: Parts = { selection: [], shape: [] };
+  for (const f of picked) {
+    if (!isSelectable(f)) continue;
+    // Relations only take scalars, so they don't fan out into other relations.
+    if (isElement && !isLeaf(getNamedType(f.type))) continue;
+    const built = buildField(f, { ...ctx, objectDepth: ctx.objectDepth + 1 });
+    if (!built) continue;
+    parts.selection.push(built.selection);
+    parts.shape.push(`${safeKey(f.name)}: ${built.zod}`);
+  }
+  return parts.selection.length ? parts : null;
+}
+
+/**
+ * Unions are mostly Matrix fields (and CKEditor nested entries): a list of blocks, each an entry
+ * of one of several entry types. Every block gets the shared element fields through
+ * EntryInterface, plus its own entry type's custom fields, and the Zod schema is a union
+ * discriminated on __typename. Non-entry members (CKEditor markup chunks) get their own fields.
+ */
+function unionFor(members: readonly GraphQLObjectType[], ctx: Context): { zod: string; selection: string } {
+  const isEntry = (m: GraphQLObjectType) => m.getInterfaces().some((i) => i.name === 'EntryInterface');
+  const entryInterface = members.find(isEntry)?.getInterfaces().find((i) => i.name === 'EntryInterface');
+  const shared = entryInterface ? objectParts(entryInterface, ctx) : null;
+
+  const selection = ['__typename'];
+  if (shared) selection.push(`... on EntryInterface { ${shared.selection.join(' ')} }`);
+
+  const variants: string[] = [];
+  for (const member of members) {
+    const shape = [`__typename: z.literal(${JSON.stringify(member.name)})`];
+    let own: Parts | null = null;
+    if (isEntry(member)) {
+      if (shared) shape.push(...shared.shape);
+      const canExpand = ctx.blockStack.length < MAX_BLOCK_DEPTH && !ctx.blockStack.includes(member.name);
+      if (canExpand) own = customFields(member, { ...ctx, blockStack: [...ctx.blockStack, member.name] });
+    } else {
+      // The union field already took a level of depth; its members sit at that same level.
+      own = objectParts(member, ctx);
+    }
+    if (own?.selection.length) {
+      selection.push(`... on ${member.name} { ${own.selection.join(' ')} }`);
+      shape.push(...own.shape);
+    }
+    variants.push(`z.object({ ${shape.join(', ')} })`);
+  }
+
+  const zod =
+    variants.length === 0
+      ? 'z.object({ __typename: z.string() })'
+      : variants.length === 1
+        ? variants[0]!
+        : `z.discriminatedUnion('__typename', [${variants.join(', ')}])`;
+  return { zod, selection: selection.join(' ') };
 }
 
 function wrapZod(type: GraphQLOutputType, inner: string): string {
@@ -267,6 +352,11 @@ function isSelectable(field: GraphQLField<unknown, unknown>): boolean {
 
 export function handleFromTypeName(typeName: string): string {
   return typeName.replace(/_Entry$/, '');
+}
+
+/** `news_Entry` → `news`, safe to use inside an alias. */
+function keyPart(typeName: string): string {
+  return handleFromTypeName(typeName).replace(/\W+/g, '_');
 }
 
 function exportNameFor(typeName: string): string {

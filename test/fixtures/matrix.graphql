@@ -1,0 +1,109 @@
+# A small Craft-shaped schema for Matrix edge cases:
+# - `blocks` is a Matrix field whose block types include one (gallery) that contains `blocks` again
+# - `body` is plain text on page and text blocks, but a relation on quote blocks
+
+scalar DateTime
+
+interface EntryInterface {
+  id: ID
+  uid: String
+  title: String
+  slug: String
+  uri: String
+  url: String
+  typeHandle: String!
+  sectionHandle: String
+  siteHandle: String
+  siteId: Int
+  postDate: DateTime
+  dateUpdated: DateTime
+}
+
+interface AssetInterface {
+  id: ID
+  url: String
+  alt: String
+  width: Int
+  height: Int
+}
+
+type Asset implements AssetInterface {
+  id: ID
+  url: String
+  alt: String
+  width: Int
+  height: Int
+}
+
+union blocks_MatrixField = text_Entry | quote_Entry | gallery_Entry
+
+type page_Entry implements EntryInterface {
+  id: ID
+  uid: String
+  title: String
+  slug: String
+  uri: String
+  url: String
+  typeHandle: String!
+  sectionHandle: String
+  siteHandle: String
+  siteId: Int
+  postDate: DateTime
+  dateUpdated: DateTime
+  body: String
+  blocks: [blocks_MatrixField]
+}
+
+type text_Entry implements EntryInterface {
+  id: ID
+  uid: String
+  title: String
+  slug: String
+  uri: String
+  url: String
+  typeHandle: String!
+  sectionHandle: String
+  siteHandle: String
+  siteId: Int
+  postDate: DateTime
+  dateUpdated: DateTime
+  body: String
+}
+
+type quote_Entry implements EntryInterface {
+  id: ID
+  uid: String
+  title: String
+  slug: String
+  uri: String
+  url: String
+  typeHandle: String!
+  sectionHandle: String
+  siteHandle: String
+  siteId: Int
+  postDate: DateTime
+  dateUpdated: DateTime
+  body: [EntryInterface]
+  attribution: String
+}
+
+type gallery_Entry implements EntryInterface {
+  id: ID
+  uid: String
+  title: String
+  slug: String
+  uri: String
+  url: String
+  typeHandle: String!
+  sectionHandle: String
+  siteHandle: String
+  siteId: Int
+  postDate: DateTime
+  dateUpdated: DateTime
+  images: [AssetInterface]
+  blocks: [blocks_MatrixField]
+}
+
+type Query {
+  entries(section: [String], type: [String], site: [String], limit: Int, offset: Int, orderBy: String): [EntryInterface]
+}

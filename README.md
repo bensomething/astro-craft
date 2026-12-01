@@ -103,7 +103,16 @@ astro-craft generate [--endpoint <url>] [--token <token>] [--schema <file>]
 - Plain fields, dropdowns, dates, numbers, lightswitches: as-is.
 - Structured values (link fields, tables, CKEditor, plugin objects): their fields, up to three levels deep.
 - Relations (entries, assets, categories, users): a fixed set of element fields (`id`, `title`, `slug`, `uri`, `url`, and `alt`/`width`/`height`/`kind` for assets). Nested relations aren't followed.
-- Matrix: each block's `__typename` and element fields, including `typeHandle`. Block field content isn't selected yet; add it with `query` for now.
+- Matrix (and CKEditor nested entries): every block gets `__typename`, its element fields (`id`, `title`, `typeHandle`…) and its own entry type's fields. The Zod schema is a union on `__typename`, so checking it narrows the block's type:
+
+  ```astro
+  {data.blocks.map((block) =>
+    block?.__typename === 'quote_Entry' ? <blockquote>{block.quote}</blockquote> : null
+  )}
+  ```
+
+  Matrix inside Matrix is followed three levels deep. A block type that contains itself is expanded once, then its inner copies only get the element fields.
+- Clashing handles: if a field handle means different field types on different entry types (say `body` is plain text on one and a relation on another), GraphQL can't return both under one key. The first entry type alphabetically keeps `body`; the others get an alias such as `body_quote`.
 
 ## Local development with DDEV
 
