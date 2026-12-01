@@ -123,6 +123,74 @@ The same steps on Netlify, Vercel and Cloudflare:
 
 Astro replaces `import.meta.env` values when it builds, so the preview route in [Live Preview](#live-preview) gets the variables from the build, which works on every host. To read the token at run time instead, so it isn't in the built server code, declare it as a secret with [`astro:env`](https://docs.astro.build/en/guides/environment-variables/#type-safe-environment-variables) and pass it as `token`.
 
+### With Craft on your own machine
+
+Craft doesn't have to be online. It can run locally (in DDEV, say) while you build the site on the same machine and upload the result. The host never talks to Craft, so it serves a plain static site.
+
+**Deploy from your machine.** A deploy hook starts a build on the host's servers, which can't reach a local Craft, so build locally and upload `dist/` with the host's CLI instead. Add a script to `package.json`:
+
+```json
+{
+  "scripts": {
+    "deploy": "astro build && wrangler deploy"
+  }
+}
+```
+
+The upload step for each host:
+
+- **Cloudflare (Workers):** `wrangler deploy`, with `"assets": { "directory": "./dist" }` in `wrangler.jsonc`. For Pages: `wrangler pages deploy dist --project-name=your-site`.
+- **Netlify:** `netlify deploy --prod --no-build --dir=dist`. `--no-build` uploads the build you just made, where Netlify's CLI would otherwise build again.
+- **Vercel:** replace the whole script with `vercel build --prod && vercel deploy --prebuilt --prod`. `vercel build` runs `astro build` locally.
+
+Run `npm run deploy` whenever you've finished editing. `CRAFT_GRAPHQL_ENDPOINT` and `CRAFT_GRAPHQL_TOKEN` stay in your local `.env`, and the host doesn't need them. With DDEV, set `NODE_EXTRA_CA_CERTS` first (see [Local development with DDEV](#local-development-with-ddev)).
+
+**Make the assets public.** Image and file URLs in your content point at the local Craft, such as `https://my-site.ddev.site/uploads/photo.jpg`, which doesn't exist once the site is live. Two ways round it:
+
+- **Store assets in a public bucket.** Put Craft's asset volumes on Cloudflare R2 or Amazon S3, with the bucket's public URL as the volume's base URL. Asset URLs then work everywhere: images, PDFs, and links inside rich text. This is the more reliable option.
+- **Let Astro copy the images into the build.** List the local Craft domain in `image.domains`, and images rendered with `<Image>` or `<Picture>` are downloaded, optimised and written into `dist/`. That covers only images rendered that way: file links and images inside rich text still point at the local Craft.
+
+  ```js
+  // astro.config.mjs
+  export default defineConfig({
+    image: { domains: ['my-site.ddev.site'] },
+  });
+  ```
+
+**Keep Live Preview local.** Production can't reach Craft, so the preview route only needs to exist in `astro dev`. Move it out of `src/pages` (to `src/preview.astro`, say) and add it for the dev server only. Builds then need no adapter:
+
+```js
+// astro.config.mjs
+export default defineConfig({
+  integrations: [
+    {
+      name: 'craft-preview',
+      hooks: {
+        'astro:config:setup': ({ command, injectRoute }) => {
+          if (command === 'dev') {
+            injectRoute({ pattern: '/preview', entrypoint: './src/preview.astro', prerender: false });
+          }
+        },
+      },
+    },
+  ],
+});
+```
+
+Drop `export const prerender = false` from the page, and set Rocket's Preview URL to `http://localhost:4321/preview`. Live Preview works whenever `astro dev` is running.
+
+**Set Rocket up for it:**
+
+- **Front-end URL:** the live domain, so entry URLs and the CP's View links point at the live site.
+- **Deploy hooks:** none. Rebuilding is `npm run deploy`.
+- **Preview URL:** `http://localhost:4321/preview`.
+
+**Things to know:**
+
+- The content exists only on your machine. Back it up, with `ddev snapshot` or regular database exports.
+- Only you can edit. For other editors, Craft has to be online.
+- Anything that needs Craft at request time, such as forms, search or user accounts, needs another service once the site is static.
+
 ## Loader options
 
 | Option | Default | |
