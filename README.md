@@ -177,13 +177,36 @@ export default defineConfig({
 });
 ```
 
-Drop `export const prerender = false` from the page, and set Rocket's Preview URL to `http://localhost:4321/preview`. Live Preview works whenever `astro dev` is running.
+Drop `export const prerender = false` from the page, and set Rocket's Preview URL to `https://localhost:4321/preview`. Live Preview works whenever `astro dev` is running.
+
+**Serve `astro dev` over HTTPS.** Craft's control panel is on HTTPS (DDEV sites are), and browsers won't show an `http://` page inside an `https://` one, so an `http://localhost` preview pane stays blank. DDEV already installed [mkcert](https://github.com/FiloSottile/mkcert), so make a certificate your browser trusts:
+
+```bash
+mkcert -cert-file certs/localhost.pem -key-file certs/localhost-key.pem localhost 127.0.0.1
+```
+
+Add `certs/` to `.gitignore`, then hand the certificate to Vite:
+
+```js
+// astro.config.mjs
+import { readFileSync } from 'node:fs';
+
+export default defineConfig({
+  vite: {
+    server: {
+      https: { cert: readFileSync('certs/localhost.pem'), key: readFileSync('certs/localhost-key.pem') },
+    },
+  },
+});
+```
+
+The dev server then answers only on `https://localhost:4321`. Typing `localhost:4321` makes the browser try `http://`, which fails with a dropped connection.
 
 **Set Rocket up for it:**
 
 - **Front-end URL:** the live domain, so entry URLs and the CP's View links point at the live site.
 - **Deploy hooks:** none. Rebuilding is `npm run deploy`.
-- **Preview URL:** `http://localhost:4321/preview`.
+- **Preview URL:** `https://localhost:4321/preview`.
 
 **Things to know:**
 
