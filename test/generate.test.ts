@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { parse, validate, type GraphQLSchema } from 'graphql';
+import { buildSchema as buildGraphqlSchema, parse, validate, type GraphQLSchema } from 'graphql';
 import { z } from 'astro/zod';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { describeEntryTypes, generateModule, loadSchema } from '../src/generate/index.js';
@@ -46,6 +46,54 @@ describe('describeEntryTypes', () => {
     for (const t of describeEntryTypes(schema)) {
       expect(() => toEntryType(t)).not.toThrow();
     }
+  });
+});
+
+describe('Content Block fields', () => {
+  // Shaped like Craft 5.8+: a Content Block's value is an element that also implements ContentBlockInterface.
+  const sdl = `
+    interface ElementInterface { id: ID uid: String title: String slug: String uri: String }
+    interface EntryInterface { id: ID uid: String title: String slug: String uri: String url: String typeHandle: String! sectionHandle: String }
+    interface ContentBlockInterface { id: ID uid: String title: String slug: String uri: String fieldId: Int ownerId: Int }
+    type place_Entry implements ElementInterface & EntryInterface {
+      id: ID uid: String title: String slug: String uri: String url: String typeHandle: String! sectionHandle: String
+      country: String
+    }
+    type record_ContentBlock implements ElementInterface & ContentBlockInterface {
+      id: ID uid: String title: String slug: String uri: String fieldId: Int ownerId: Int
+      recordToBeat: String
+      newRecord: Boolean
+      venue: [EntryInterface]!
+      nested: record_ContentBlock
+    }
+    type challenge_Entry implements ElementInterface & EntryInterface {
+      id: ID uid: String title: String slug: String uri: String url: String typeHandle: String! sectionHandle: String
+      recordDetails: record_ContentBlock
+    }
+    type Query { entries: [EntryInterface] }
+  `;
+  const cbSchema = buildGraphqlSchema(sdl);
+  const challenge = () => describeEntryTypes(cbSchema, { include: ['challenge'] })[0]!;
+
+  it('selects the block’s own fields, not just element fields', () => {
+    const { fragment } = challenge();
+    expect(fragment).toMatch(/^recordDetails \{ recordToBeat newRecord venue \{ [^}]*typeHandle[^}]* \}/);
+    expect(fragment).not.toMatch(/recordDetails \{ id /);
+    expect(fragment).not.toContain('ownerId');
+  });
+
+  it('stops a block that contains itself', () => {
+    expect(challenge().fragment.match(/nested/g)).toBeNull();
+  });
+
+  it('builds a valid query and a schema that parses the data', () => {
+    const entryType = toEntryType(challenge());
+    const query = `{ entries { ... on ${entryType.typeName} { ${entryType.fragment} } } }`;
+    expect(validate(cbSchema, parse(query))).toEqual([]);
+    const parsed = entryType.fields.parse({
+      recordDetails: { recordToBeat: '45:00', newRecord: true, venue: [] },
+    }) as { recordDetails: { recordToBeat: string | null } | null };
+    expect(parsed.recordDetails?.recordToBeat).toBe('45:00');
   });
 });
 

@@ -249,6 +249,11 @@ function zodFor(type: GraphQLNamedType, ctx: Context): { zod: string; selection?
     const values = type.getValues().map((v) => JSON.stringify(v.name));
     return { zod: values.length ? `z.enum([${values.join(', ')}])` : 'z.string()' };
   }
+  if (isObjectType(type) && isContentBlock(type)) {
+    const parts = contentBlockParts(type, ctx);
+    if (!parts) return null;
+    return { zod: `z.object({ ${parts.shape.join(', ')} })`, selection: parts.selection.join(' ') };
+  }
   if (isInterfaceType(type) || isObjectType(type)) {
     const parts = objectParts(type, ctx);
     if (!parts) return null;
@@ -263,6 +268,32 @@ function isElementType(type: GraphQLObjectType | GraphQLInterfaceType): boolean 
     ELEMENT_INTERFACES.has(type.name) ||
     (isObjectType(type) && type.getInterfaces().some((i) => ELEMENT_INTERFACES.has(i.name)))
   );
+}
+
+/** A Content Block field's value (Craft 5.8+). It's an element, but one that belongs to its owner, like a Matrix block. */
+function isContentBlock(type: GraphQLObjectType): boolean {
+  return type.getInterfaces().some((i) => i.name === 'ContentBlockInterface');
+}
+
+/**
+ * A Content Block's own fields: everything not on ContentBlockInterface, selected like an entry
+ * type's custom fields. Treated as a relation it would only get element fields, none of its content.
+ */
+function contentBlockParts(type: GraphQLObjectType, ctx: Context): Parts | null {
+  // A Content Block inside itself would recurse forever. Share the Matrix limit.
+  if (ctx.blockStack.length >= MAX_BLOCK_DEPTH || ctx.blockStack.includes(type.name)) return null;
+  const base = type.getInterfaces().find((i) => i.name === 'ContentBlockInterface')!.getFields();
+  const inner: Context = { ...ctx, objectDepth: 1, blockStack: [...ctx.blockStack, type.name] };
+
+  const parts: Parts = { selection: [], shape: [] };
+  for (const field of Object.values(type.getFields())) {
+    if (field.name in base || ctx.exclude.has(field.name) || !isSelectable(field)) continue;
+    const built = buildField(field, inner);
+    if (!built) continue;
+    parts.selection.push(built.selection);
+    parts.shape.push(`${safeKey(field.name)}: ${built.zod}`);
+  }
+  return parts.selection.length ? parts : null;
 }
 
 /** Fields of an object or interface. Elements get a fixed set of scalars; other objects are followed a few levels. */
