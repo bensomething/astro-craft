@@ -224,13 +224,33 @@ The dev server then answers only on `https://localhost:4321`. Typing `localhost:
 | `type` | all | Entry type handle(s) |
 | `site` | primary site | Site handle(s), or `'*'` for all. With several sites, entry IDs become `site:id` |
 | `entryTypes` | none | Generated entry types. Entries of other types are skipped with a warning |
-| `query` | none | Extra GraphQL selection for fields you write by hand |
+| `query` | none | Extra GraphQL selection for fields you write by hand. See [Fields you write by hand](#fields-you-write-by-hand) |
+| `fields` | none | Zod shape for what `query` selects, so those fields are validated and typed |
 | `orderBy` | `elements.id ASC` | Ordering used while paging |
 | `pageSize` | `100` | Entries per request |
 | `includeNested` | `false` | Also load nested entries (Matrix blocks). They have no section, so they only appear when `section` isn't set, and their `sectionHandle` is `null` |
 | `getId` | entry ID | Custom store key |
 
 Without `entryTypes`, each entry has the base fields (`id`, `uid`, `title`, `slug`, `uri`, `url`, `typeHandle`, `sectionHandle`, `siteHandle`, `siteId`, `postDate`, `dateUpdated`) plus whatever `query` selects, unvalidated.
+
+### Fields you write by hand
+
+Use `query` for what the generator can't write, such as an image transform, and `fields` to describe it:
+
+```ts
+import { z } from 'astro/zod';
+
+craftLoader({
+  section: 'news',
+  entryTypes: [newsEntry],
+  query: 'thumb: image { url(transform: "thumb") }',
+  fields: { thumb: z.array(z.object({ url: z.string().nullable() })) },
+});
+```
+
+`entry.data.thumb` is then validated and typed. `query` is added to every entry, so select a field only one entry type has inside `... on news_Entry { }`, and make its `fields` schema optional.
+
+Anything `query` selects that `fields` doesn't describe is still kept on the entry, but unvalidated and left out of its type. `getCraftPreview` takes the same `query` and `fields`, so a preview has the same shape as a collection entry.
 
 ## Generator options
 

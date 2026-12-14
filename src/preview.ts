@@ -1,7 +1,9 @@
+import type { z } from 'astro/zod';
 import { CraftGraphQLError, createCraftClient, type CraftClientOptions } from './client.js';
 import {
   baseEntrySchema,
   buildSchema,
+  schemaOptions,
   type CraftCollectionEntry,
   type CraftEntryType,
 } from './loader.js';
@@ -19,11 +21,14 @@ export interface CraftPreviewParams {
   isLivePreview: boolean;
 }
 
-export interface CraftPreviewOptions<T extends readonly CraftEntryType[]> extends Partial<CraftClientOptions> {
+export interface CraftPreviewOptions<T extends readonly CraftEntryType[], F extends z.ZodRawShape = {}>
+  extends Partial<CraftClientOptions> {
   /** Generated entry types the previewed entry may be. Same as the loader's option. */
   entryTypes?: T;
-  /** Extra GraphQL selection, for fields you write by hand. */
+  /** Extra GraphQL selection, for fields you write by hand. Same as the loader's option. */
   query?: string;
+  /** Zod shape for what `query` selects. Same as the loader's option. */
+  fields?: F;
   /** Name of Craft's token query param, if you changed `tokenParam` in Craft's general config. */
   tokenParam?: string;
 }
@@ -78,10 +83,10 @@ export function buildPreviewQuery(options: { entryTypes?: readonly CraftEntryTyp
  *
  * Returns null when the request has no preview token, so the route can redirect or 404.
  */
-export async function getCraftPreview<const T extends readonly CraftEntryType[] = []>(
+export async function getCraftPreview<const T extends readonly CraftEntryType[] = [], F extends z.ZodRawShape = {}>(
   request: URL | Request | string,
-  options: CraftPreviewOptions<T> = {},
-): Promise<CraftPreview<CraftCollectionEntry<T>> | null> {
+  options: CraftPreviewOptions<T, F> = {},
+): Promise<CraftPreview<CraftCollectionEntry<T, F>> | null> {
   const params = getPreviewParams(request, options.tokenParam);
   if (!params) return null;
 
@@ -136,7 +141,8 @@ export async function getCraftPreview<const T extends readonly CraftEntryType[] 
   }
 
   return {
-    entry: buildSchema(options.entryTypes).parse(entry) as CraftCollectionEntry<T>,
+    // The same schema as the loader's, so a preview has the same shape as a collection entry.
+    entry: buildSchema(options.entryTypes, schemaOptions(options)).parse(entry) as CraftCollectionEntry<T, F>,
     canonicalId: String(entry.canonicalId ?? entry.id),
     isLivePreview: params.isLivePreview,
   };

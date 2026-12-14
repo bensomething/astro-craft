@@ -24,8 +24,13 @@ export interface CraftLoaderOptions extends Partial<CraftClientOptions> {
    * and their schemas become the collection schema.
    */
   entryTypes?: readonly CraftEntryType[];
-  /** Extra GraphQL selection added to every entry, for fields you write by hand. */
+  /**
+   * Extra GraphQL selection added to every entry, for fields you write by hand. What it selects is
+   * kept on each entry, unvalidated, unless `fields` describes it.
+   */
   query?: string;
+  /** Zod shape for what `query` selects, so those fields are validated and typed. */
+  fields?: z.ZodRawShape;
   /** Craft `orderBy` used while paging. Keep it stable so pages don't overlap. */
   orderBy?: string;
   /** Entries fetched per request. Default 100. */
@@ -64,14 +69,19 @@ export type CraftEntry<T extends CraftEntryType> = Omit<z.infer<typeof baseEntry
   __typename: T['typeName'];
 } & z.infer<T['fields']>;
 
-/** What a collection holds: a union of the given entry types, or loose base data when none are given. */
-export type CraftCollectionEntry<T extends readonly CraftEntryType[]> = T extends readonly []
-  ? CraftEntryData
-  : { [K in keyof T]: CraftEntry<T[K]> }[number];
+/**
+ * What a collection holds: a union of the given entry types, or loose base data when none are
+ * given, plus the fields described by the `fields` option.
+ */
+export type CraftCollectionEntry<
+  T extends readonly CraftEntryType[],
+  F extends z.ZodRawShape = {},
+> = (T extends readonly [] ? CraftEntryData : { [K in keyof T]: CraftEntry<T[K]> }[number]) &
+  z.infer<z.ZodObject<F>>;
 
 /** A loader whose schema type carries the entry types, so Astro can type `entry.data`. */
-export type CraftLoader<T extends readonly CraftEntryType[]> = Loader & {
-  schema: z.ZodType<CraftCollectionEntry<T>>;
+export type CraftLoader<T extends readonly CraftEntryType[], F extends z.ZodRawShape = {}> = Loader & {
+  schema: z.ZodType<CraftCollectionEntry<T, F>>;
 };
 
 const BASE_SELECTION = Object.keys(baseEntrySchema.shape).join(' ');
@@ -92,30 +102,64 @@ export function buildEntriesQuery(options: CraftLoaderOptions): string {
   return `query CraftLoader(${vars.join(', ')}) { entries(${args.join(', ')}) { ${selection} } }`;
 }
 
-export function buildSchema(entryTypes: readonly CraftEntryType[] = []): z.ZodType {
-  const variants = entryTypes.map((t) =>
-    baseEntrySchema.extend({ __typename: z.literal(t.typeName) }).extend(t.fields.shape),
-  );
-  if (variants.length === 0) return z.looseObject(baseEntrySchema.shape);
+export interface BuildSchemaOptions {
+  /** Fields from the loader's `fields` option, added to every entry type. */
+  fields?: z.ZodRawShape;
+  /**
+   * Keep keys the schema doesn't describe. On when the loader has a `query`: Zod strips unknown
+   * keys, so without this whatever `query` selects beyond `fields` would vanish without a word.
+   */
+  loose?: boolean;
+}
+
+/** buildSchema's options for a loader's (or preview's) `query` and `fields`. */
+export function schemaOptions(options: { query?: string; fields?: z.ZodRawShape }): BuildSchemaOptions {
+  return { fields: options.fields, loose: !!options.query?.trim() };
+}
+
+export function buildSchema(
+  entryTypes: readonly CraftEntryType[] = [],
+  { fields = {}, loose = false }: BuildSchemaOptions = {},
+): z.ZodType {
+  if (entryTypes.length === 0) return z.looseObject({ ...baseEntrySchema.shape, ...fields });
+  const variants = entryTypes.map((t) => {
+    const variant = baseEntrySchema
+      .extend({ __typename: z.literal(t.typeName) })
+      .extend(t.fields.shape)
+      .extend(fields);
+    return loose ? variant.loose() : variant;
+  });
   if (variants.length === 1) return variants[0]!;
   return z.discriminatedUnion('__typename', variants as [typeof variants[0], ...typeof variants]);
 }
+
+/**
+ * Part of every entry's digest. Bump it when a release turns the same Craft response into different
+ * stored data, so entries saved by the old version are rewritten. Astro only clears the store when
+ * the content config changes, not when a loader package does.
+ *
+ * 2: `query` fields are kept instead of stripped.
+ */
+const DIGEST_VERSION = 2;
 
 function toList(value: string | string[] | undefined): string[] | undefined {
   return value === undefined ? undefined : Array.isArray(value) ? value : [value];
 }
 
-export function craftLoader<const T extends readonly CraftEntryType[] = []>(
-  options: CraftLoaderOptions & { entryTypes?: T },
-): CraftLoader<T> {
+export function craftLoader<const T extends readonly CraftEntryType[] = [], F extends z.ZodRawShape = {}>(
+  options: CraftLoaderOptions & { entryTypes?: T; fields?: F },
+): CraftLoader<T, F> {
   const pageSize = options.pageSize ?? 100;
   const query = buildEntriesQuery(options);
   const multiSite = options.site === '*' || (Array.isArray(options.site) && options.site.length > 1);
   const getId = options.getId ?? ((e: CraftEntryData) => (multiSite ? `${e.siteHandle}:${e.id}` : e.id));
+  // The query is in the digest so that changing what's selected (entry types, `query`) rewrites
+  // entries even when the data that comes back happens to be the same.
+  const digestPrefix = `astro-craft@${DIGEST_VERSION}\n${query}\n`;
 
   return {
     name: '@bensomething/astro-craft',
-    schema: buildSchema(options.entryTypes) as z.ZodType<CraftCollectionEntry<T>>,
+    schema: buildSchema(options.entryTypes, schemaOptions(options)) as z.ZodType<CraftCollectionEntry<T, F>>,
     async load({ store, logger, parseData, generateDigest }) {
       const endpoint = options.endpoint ?? process.env.CRAFT_GRAPHQL_ENDPOINT;
       const token = options.token ?? process.env.CRAFT_GRAPHQL_TOKEN;
@@ -156,7 +200,10 @@ export function craftLoader<const T extends readonly CraftEntryType[] = []>(
           const id = getId(entry);
           seen.add(id);
           const data = await parseData({ id, data: entry });
-          if (store.set({ id, data, digest: generateDigest(entry) })) changed++;
+          // Digest what's stored, not what Craft sent, so a change in parsing (from `fields`, say)
+          // rewrites the entry too.
+          const digest = generateDigest(digestPrefix + JSON.stringify(data));
+          if (store.set({ id, data, digest })) changed++;
         }
         if (entries.length < pageSize) break;
       }

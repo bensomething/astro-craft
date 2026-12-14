@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { z } from 'astro/zod';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CraftGraphQLError, createCraftClient } from '../src/client.js';
 import { buildSchema, craftLoader } from '../src/loader.js';
 
@@ -115,6 +116,81 @@ describe('craftLoader', () => {
     delete process.env.CRAFT_GRAPHQL_ENDPOINT;
     await expect(craftLoader({}).load(ctx)).rejects.toThrow(/needs an endpoint/);
     if (before !== undefined) process.env.CRAFT_GRAPHQL_ENDPOINT = before;
+  });
+});
+
+describe('craftLoader schema with query and fields', () => {
+  const newsEntry = { typeName: 'news_Entry', fragment: 'summary', fields: z.object({ summary: z.string().nullable() }) } as const;
+  const loaded = { ...entry(1), summary: 'Hi', thumb: [{ url: 'https://cdn.test/a.webp' }] };
+
+  it('keeps what query selects, where the generated schema used to strip it', () => {
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }' });
+    expect(loader.schema.parse(loaded)).toMatchObject({ summary: 'Hi', thumb: [{ url: 'https://cdn.test/a.webp' }] });
+  });
+
+  it('validates and types what query selects when fields describes it', () => {
+    const loader = craftLoader({
+      endpoint: 'x',
+      entryTypes: [newsEntry],
+      query: 'thumb: image { url }',
+      fields: { thumb: z.array(z.object({ url: z.string() })) },
+    });
+    const data = loader.schema.parse(loaded);
+    expect(data.thumb[0]?.url).toBe('https://cdn.test/a.webp');
+    expectTypeOf(data.thumb).toEqualTypeOf<{ url: string }[]>();
+    expect(loader.schema.safeParse({ ...loaded, thumb: 'nope' }).success).toBe(false);
+  });
+
+  it('applies fields across several entry types', () => {
+    const pageEntry = { typeName: 'page_Entry', fragment: '', fields: z.object({}) } as const;
+    const loader = craftLoader({
+      endpoint: 'x',
+      entryTypes: [newsEntry, pageEntry],
+      query: 'thumb: image { url }',
+      fields: { thumb: z.array(z.object({ url: z.string() })) },
+    });
+    expect(loader.schema.parse({ ...loaded, __typename: 'page_Entry' })).toMatchObject({ thumb: loaded.thumb });
+  });
+
+  it('still drops unknown keys when there is no query', () => {
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [newsEntry] });
+    expect(loader.schema.parse(loaded)).not.toHaveProperty('thumb');
+  });
+
+  it('adds fields to the loose schema used without entry types', () => {
+    const loader = craftLoader({ endpoint: 'x', query: 'thumb: image { url }', fields: { thumb: z.array(z.object({ url: z.string() })) } });
+    expect(loader.schema.safeParse({ ...loaded, thumb: 'nope' }).success).toBe(false);
+    expect(loader.schema.parse(loaded)).toMatchObject({ summary: 'Hi', thumb: loaded.thumb });
+  });
+
+  it('rewrites entries stored by an older version, even when the new data matches the old digest', async () => {
+    // The previous version stripped `thumb` but digested the raw response. The new version keeps
+    // `thumb`, so its parsed data is exactly that raw response: same JSON as the old digest's input.
+    const { ctx, data } = fakeContext();
+    const { thumb: _dropped, ...stripped } = loaded;
+    (ctx as { store: { set: (e: object) => boolean } }).store.set({ id: '1', data: stripped, digest: JSON.stringify(loaded) });
+
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }', fetch: fakeCraft([loaded] as never).fetch });
+    await loader.load({ ...(ctx as object), parseData: async ({ data: d }: { data: unknown }) => loader.schema.parse(d) } as never);
+    expect(data.get('1')!.data).toHaveProperty('thumb');
+  });
+
+  it('rewrites entries when the query changes, even if the data is the same', async () => {
+    const { ctx, data, logger } = fakeContext();
+    const run = (query: string) => craftLoader({ endpoint: 'x', query, fetch: fakeCraft([entry(1)]).fetch }).load(ctx);
+    await run('a');
+    await run('a');
+    expect(logger.info).toHaveBeenLastCalledWith('Loaded 1 entries from Craft (0 changed, 0 removed)');
+    await run('b');
+    expect(logger.info).toHaveBeenLastCalledWith('Loaded 1 entries from Craft (1 changed, 0 removed)');
+    expect(data.size).toBe(1);
+  });
+
+  it('sends the query with the entry type fragments', async () => {
+    const craft = fakeCraft([]);
+    const { ctx } = fakeContext();
+    await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }', fetch: craft.fetch }).load(ctx);
+    expect(craft.calls[0]!.query).toContain('... on news_Entry { summary } thumb: image { url }');
   });
 });
 

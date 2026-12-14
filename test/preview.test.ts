@@ -54,6 +54,19 @@ describe('buildPreviewQuery', () => {
 });
 
 describe('getCraftPreview', () => {
+  it('keeps what query selects, typed by fields, like the loader', async () => {
+    const craft = fakeCraft({ ...draft, thumb: [{ url: 'https://cdn.test/a.webp' }] });
+    const preview = await getCraftPreview('https://example.com/preview?id=244&token=tok', {
+      endpoint: 'x',
+      entryTypes: [newsEntry],
+      query: 'thumb: image { url }',
+      fields: { thumb: z.array(z.object({ url: z.string() })) },
+      fetch: craft.fetch,
+    });
+    expect(preview?.entry.thumb[0]?.url).toBe('https://cdn.test/a.webp');
+    expect(craft.requests[0]!.body.query).toContain('thumb: image { url }');
+  });
+
   it('returns null when the request is not a preview', async () => {
     expect(await getCraftPreview('https://example.com/preview?id=1', { endpoint: 'x' })).toBeNull();
   });
