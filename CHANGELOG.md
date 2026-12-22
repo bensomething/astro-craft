@@ -1,6 +1,6 @@
 # Release Notes for @bensomething/astro-craft
 
-## Unreleased
+## 0.1.0-beta.3 - 2026-12-22
 
 - Fields that `query` selects inside nested fields, such as an extra field on a Matrix block's related asset, are now kept. Before, only top-level extras survived and nested ones were stripped without a word. This applies to `getCraftPreview` too.
 - Collections are no longer cut short when Craft's `maxGraphqlResults` setting is lower than `pageSize`. Craft caps every page without an error, and the loader took the first short page as the end. It now pages until it gets an empty page, so a collection whose last page is full or short costs one more request.
