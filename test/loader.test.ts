@@ -1,6 +1,6 @@
 import { z } from 'astro/zod';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
-import { CraftGraphQLError, createCraftClient } from '../src/client.js';
+import { CraftGraphQLError, createCraftClient, describeErrorPath } from '../src/client.js';
 import { buildCountQuery, buildSchema, craftLoader, deepLoose } from '../src/loader.js';
 
 function entry(id: number, site = 'default') {
@@ -192,6 +192,33 @@ describe('craftLoader', () => {
     expect(logger.info).not.toHaveBeenCalledWith(expect.stringMatching(/maxGraphqlResults/));
   });
 
+  it('names the entry whose field makes Craft fail', async () => {
+    const all = Array.from({ length: 9 }, (_, i) => ({ ...entry(i + 1), title: `Entry ${i + 1}` }));
+    const requests: string[] = [];
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const { query, variables } = JSON.parse(String(init?.body));
+      requests.push(query);
+      const rows = variables.id ? all.filter((e) => variables.id.includes(e.id)) : all.slice(variables.offset, variables.offset + variables.limit);
+      // Only the full selection reaches the broken field, and only entry 6 has it.
+      if (!query.includes('{ id title }') && rows.some((e) => e.id === '6')) {
+        return jsonResponse({ data: { entries: null }, errors: [{ message: 'Internal server error', debugMessage: 'Invalid transform handle: nope' }] });
+      }
+      return jsonResponse({ data: { entries: rows } });
+    });
+    const { ctx } = fakeContext();
+    const load = craftLoader({ endpoint: 'x', fetch: fetch as never }).load(ctx);
+    await expect(load).rejects.toThrow('Craft couldn\'t load entry 6 "Entry 6". Craft GraphQL error: Invalid transform handle: nope');
+    expect(requests.length).toBeLessThanOrEqual(10);
+  });
+
+  it("doesn't blame an entry for a query Craft rejects outright", async () => {
+    const fetch = vi.fn(async () =>
+      jsonResponse({ errors: [{ message: 'Cannot query field "nope"', extensions: { category: 'graphql' } }] }));
+    const { ctx } = fakeContext();
+    await expect(craftLoader({ endpoint: 'x', fetch: fetch as never }).load(ctx)).rejects.toThrow(/^Craft GraphQL error: Cannot query field "nope"$/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('fails clearly without an endpoint', async () => {
     const { ctx } = fakeContext();
     const before = process.env.CRAFT_GRAPHQL_ENDPOINT;
@@ -321,6 +348,30 @@ describe('deepLoose', () => {
   it('leaves refined objects as they are, so their checks still run', () => {
     const refined = z.object({ a: z.string() }).refine((v) => v.a !== 'no');
     expect(() => deepLoose(z.object({ r: refined })).parse({ r: { a: 'no' } })).toThrow();
+  });
+});
+
+describe('GraphQL error location', () => {
+  const data = { entries: [{ id: '10', title: 'First' }, { id: '812', title: 'Bike ride', gallery: [{ id: '900' }, { id: '901', film: null }] }] };
+
+  it('names the entry a failing nested field belongs to', () => {
+    expect(describeErrorPath(['entries', 1, 'gallery', 1, 'film'], data)).toBe(' at entries.1.gallery.1.film (element 812 "Bike ride")');
+  });
+
+  it('gives the path alone when Craft returned no data', () => {
+    expect(describeErrorPath(['entries', 1, 'gallery'], null)).toBe(' at entries.1.gallery');
+    expect(describeErrorPath(undefined, data)).toBe('');
+  });
+
+  it('puts it in the thrown message', async () => {
+    const fetch = async () => jsonResponse({
+      data,
+      errors: [{ message: 'Polymedia provider timed out', path: ['entries', 1, 'gallery', 1, 'film'] }],
+    });
+    const query = createCraftClient({ endpoint: 'x', fetch: fetch as never });
+    await expect(query('{ entries { id } }')).rejects.toThrow(
+      'Craft GraphQL error at entries.1.gallery.1.film (element 812 "Bike ride"): Polymedia provider timed out',
+    );
   });
 });
 

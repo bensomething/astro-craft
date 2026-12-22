@@ -50,6 +50,30 @@ const RETRY_STATUSES = new Set([429, 502, 503, 504]);
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Where a GraphQL error happened, for its message: the path Craft reports, plus the element it
+ * belongs to, found by following the path into the data Craft returned with the error. A field
+ * that fails on one entry then says which entry, rather than only an index into one page.
+ * Returns '' without a path.
+ */
+export function describeErrorPath(path: Array<string | number> | undefined, data: unknown): string {
+  if (!path?.length) return '';
+  type Element = { id?: unknown; title?: unknown };
+  let element: Element | undefined;
+  let node: unknown = data;
+  // Stop before the last step: that's the field that failed, which Craft returns as null.
+  for (const step of path.slice(0, -1)) {
+    if (node === null || typeof node !== 'object') break;
+    node = (node as Record<string | number, unknown>)[step];
+    // The outermost element on the path, which is the entry being loaded.
+    if (!element && node && typeof node === 'object' && 'id' in node) element = node as Element;
+  }
+  const at = ` at ${path.join('.')}`;
+  if (!element) return at;
+  const title = typeof element.title === 'string' && element.title ? ` "${element.title}"` : '';
+  return `${at} (element ${String(element.id)}${title})`;
+}
+
 export function createCraftClient(options: CraftClientOptions): CraftQuery {
   const { endpoint, token, headers = {}, timeout = 30_000, retries = 3, retryDelay = 1000 } = options;
   const doFetch = options.fetch ?? globalThis.fetch;
@@ -118,9 +142,16 @@ export function createCraftClient(options: CraftClientOptions): CraftQuery {
     }
 
     if (body.errors?.length) {
-      const first = body.errors[0]!.message;
+      const first = body.errors[0]!;
+      const where = describeErrorPath(first.path, body.data);
+      // In dev mode Craft puts the real cause in debugMessage and only "Internal server error" in message.
+      const reason = typeof first.debugMessage === 'string' && first.debugMessage ? first.debugMessage : first.message;
       const more = body.errors.length > 1 ? ` (and ${body.errors.length - 1} more)` : '';
-      throw new CraftGraphQLError(`Craft GraphQL error: ${first}${more}`, body.errors, response.status);
+      throw new CraftGraphQLError(
+        `Craft GraphQL error${where}: ${reason}${more}`,
+        body.errors,
+        response.status,
+      );
     }
 
     if (!response.ok || body.data === undefined) {

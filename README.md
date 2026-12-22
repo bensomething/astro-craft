@@ -257,7 +257,7 @@ craftLoader({
 
 `entry.data.thumb` is then validated and typed. `query` is added to every entry, so select a field only one entry type has inside `... on news_Entry { }`, and make its `fields` schema optional.
 
-Anything `query` selects that `fields` doesn't describe is still kept on the entry, at any depth (an extra field on a Matrix block's related asset, say), but unvalidated and left out of its type. To type a nested extra, extend that part of the schema in `fields`. `getCraftPreview` takes the same `query` and `fields`, so a preview has the same shape as a collection entry.
+Anything `query` selects that `fields` doesn't describe is still kept on the entry, at any depth (an extra field on a Matrix block's related asset, say), but unvalidated and left out of its type. To type a nested extra, extend that part of the schema in `fields`. One exception, for schemas you write yourself: inside `z.lazy()`, `.transform()`, `z.record()`, a `.default()` or an object with `.refine()`, extras are still stripped, so describe them in that schema. Generated schemas don't use these. `getCraftPreview` takes the same `query` and `fields`, so a preview has the same shape as a collection entry.
 
 ## Generator options
 

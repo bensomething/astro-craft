@@ -1,6 +1,6 @@
 import { z } from 'astro/zod';
 import type { Loader } from 'astro/loaders';
-import { createCraftClient, type CraftClientOptions } from './client.js';
+import { CraftGraphQLError, createCraftClient, type CraftClientOptions, type CraftQuery } from './client.js';
 
 /** One Craft entry type: its GraphQL fragment paired with a Zod schema for the same fields. */
 export interface CraftEntryType {
@@ -103,9 +103,16 @@ export type CraftLoader<T extends readonly CraftEntryType[], F extends z.ZodRawS
 
 const BASE_SELECTION = Object.keys(baseEntrySchema.shape).join(' ');
 
-export function buildEntriesQuery(options: CraftLoaderOptions): string {
+export function buildEntriesQuery(
+  options: CraftLoaderOptions,
+  { byId = false, selection: only }: { byId?: boolean; selection?: string } = {},
+): string {
   const args: string[] = ['limit: $limit', 'offset: $offset', 'orderBy: $orderBy'];
   const vars: string[] = ['$limit: Int', '$offset: Int', '$orderBy: String'];
+  if (byId) {
+    args.push('id: $id');
+    vars.push('$id: [QueryArgument]');
+  }
   for (const name of ['section', 'type', 'site'] as const) {
     if (options[name] !== undefined) {
       args.push(`${name}: $${name}`);
@@ -115,7 +122,7 @@ export function buildEntriesQuery(options: CraftLoaderOptions): string {
   const fragments = (options.entryTypes ?? [])
     .filter((t) => t.fragment.trim())
     .map((t) => `... on ${t.typeName} { ${t.fragment} }`);
-  const selection = [BASE_SELECTION, ...fragments, options.query ?? ''].filter(Boolean).join(' ');
+  const selection = only ?? [BASE_SELECTION, ...fragments, options.query ?? ''].filter(Boolean).join(' ');
   return `query CraftLoader(${vars.join(', ')}) { entries(${args.join(', ')}) { ${selection} } }`;
 }
 
@@ -176,6 +183,55 @@ export function deepLoose(schema: z.ZodType, seen = new Map<z.ZodType, z.ZodType
 /** buildSchema's options for a loader's (or preview's) `query` and `fields`. */
 export function schemaOptions(options: { query?: string; fields?: z.ZodRawShape }): BuildSchemaOptions {
   return { fields: options.fields, loose: !!options.query?.trim() };
+}
+
+/**
+ * Which entry on a failing page makes Craft's GraphQL error. Lists the page's IDs without the
+ * fields, which usually succeeds, then halves the list until one entry is left that still fails:
+ * about seven requests for a page of 100, and only after something has already gone wrong.
+ * Null if it can't be pinned down (the IDs fail too, or every half succeeds).
+ */
+async function findFailingEntry(
+  client: CraftQuery,
+  options: CraftLoaderOptions,
+  variables: Record<string, unknown>,
+  offset: number,
+): Promise<{ id: string; title: string | null; error: CraftGraphQLError } | null> {
+  type Listed = { id: string; title: string | null };
+  const { entries: listed } = await client<{ entries: Listed[] }>(
+    buildEntriesQuery(options, { selection: 'id title' }),
+    { ...variables, offset },
+  );
+  const titles = new Map(listed.map((e) => [e.id, e.title]));
+  const byId = buildEntriesQuery(options, { byId: true });
+  const failure = async (ids: string[]): Promise<CraftGraphQLError | null> => {
+    try {
+      await client(byId, { ...variables, id: ids, limit: null, offset: 0 });
+      return null;
+    } catch (error) {
+      if (error instanceof CraftGraphQLError && error.graphqlErrors.length) return error;
+      throw error;
+    }
+  };
+
+  let ids = [...new Set(listed.map((e) => e.id))];
+  let error = await failure(ids);
+  if (!error) return null;
+  while (ids.length > 1) {
+    const half = ids.slice(0, Math.ceil(ids.length / 2));
+    const firstHalf = await failure(half);
+    if (firstHalf) {
+      ids = half;
+      error = firstHalf;
+      continue;
+    }
+    const rest = ids.slice(half.length);
+    const secondHalf = await failure(rest);
+    if (!secondHalf) return null;
+    ids = rest;
+    error = secondHalf;
+  }
+  return { id: ids[0]!, title: titles.get(ids[0]!) ?? null, error };
 }
 
 /** The `entryCount` query for the same filters as buildEntriesQuery. */
@@ -267,7 +323,25 @@ export function craftLoader<const T extends readonly CraftEntryType[] = [], F ex
       let longest = 0;
       let capped = false;
       for (let offset = 0; ; ) {
-        const { entries } = await client<{ entries: CraftEntryData[] }>(query, { ...variables, offset });
+        let entries: CraftEntryData[];
+        try {
+          ({ entries } = await client<{ entries: CraftEntryData[] }>(query, { ...variables, offset }));
+        } catch (error) {
+          // Craft doesn't say which entry a field failed on, so find it, then say so.
+          if (!(error instanceof CraftGraphQLError) || !error.graphqlErrors.length) throw error;
+          // A query Craft rejects outright (an unknown field) is wrong for every entry.
+          if (error.graphqlErrors.some((e) => (e.extensions as { category?: string } | undefined)?.category === 'graphql')) {
+            throw error;
+          }
+          const culprit = await findFailingEntry(client, options, variables, offset).catch(() => null);
+          if (!culprit) throw error;
+          const title = culprit.title ? ` "${culprit.title}"` : '';
+          throw new CraftGraphQLError(
+            `Craft couldn't load entry ${culprit.id}${title}. ${culprit.error.message}`,
+            culprit.error.graphqlErrors,
+            culprit.error.status,
+          );
+        }
         if (entries.length === 0) break;
         if (entries.length < pageSize && offset > 0 && entries.length === longest) capped = true;
         received += entries.length;

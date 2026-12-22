@@ -4,6 +4,7 @@
 
 - Fields that `query` selects inside nested fields, such as an extra field on a Matrix block's related asset, are now kept. Before, only top-level extras survived and nested ones were stripped without a word. This applies to `getCraftPreview` too.
 - Collections are no longer cut short when Craft's `maxGraphqlResults` setting is lower than `pageSize`. Craft caps every page without an error, and the loader took the first short page as the end. It now pages until it gets an empty page, so a collection whose last page is full or short costs one more request.
+- When a field fails on one entry, the error now names that entry: the loader narrows the failing page down to it, which takes a few extra requests only after something has gone wrong. Craft's `debugMessage` (dev mode only) is shown in place of its generic "Internal server error".
 - `getCraftPreview` gives up after 10 seconds and one retry by default, instead of 30 seconds and three retries, so a preview pane doesn't sit blank. `timeout` and `retries` still override this.
 - Added `verifyCount`, which checks Craft's `entryCount` after loading and fails if the loader received a different number of entries, keeping the last content.
 
