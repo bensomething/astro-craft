@@ -23,7 +23,7 @@ Works with Craft 4 and 5. Nothing is installed in Craft: you need a GraphQL sche
 ## Astro setup
 
 ```bash
-npm install @bensomething/astro-craft
+npm install @bensomething/astro-craft@beta
 ```
 
 `.env`:
