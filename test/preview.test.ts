@@ -113,3 +113,47 @@ describe('getCraftPreview', () => {
     ).rejects.toThrow(/icon_Entry/);
   });
 });
+
+describe('getCraftPreview with nested query fields', () => {
+  it('keeps what query selects inside nested fields, like the loader', async () => {
+    const asset = z.object({ id: z.string() });
+    const project = {
+      typeName: 'project_Entry',
+      fragment: 'gallery { image { id } }',
+      fields: z.object({ gallery: z.array(z.object({ image: z.array(asset) })) }),
+    } as const;
+    const entry = { ...draft, __typename: 'project_Entry', gallery: [{ image: [{ id: '2', checksum: 'abc' }] }] };
+    const craft = fakeCraft(entry);
+    const preview = await getCraftPreview('https://example.com/preview?token=t&id=244', {
+      endpoint: 'https://cms.test/api', entryTypes: [project], fetch: craft.fetch,
+      query: '... on project_Entry { gallery { image { checksum } } }',
+    });
+    expect((preview!.entry as unknown as typeof entry).gallery[0]!.image[0]).toEqual({ id: '2', checksum: 'abc' });
+  });
+});
+
+describe('getCraftPreview timeouts', () => {
+  const url = 'https://example.com/preview?token=t&id=244';
+
+  it('retries once by default, not three times like a build', async () => {
+    let calls = 0;
+    const fetch = async () => {
+      calls++;
+      return new Response('<html>busy</html>', { status: 503 });
+    };
+    await expect(getCraftPreview(url, { endpoint: 'https://cms.test/api', retryDelay: 1, fetch: fetch as never })).rejects.toThrow();
+    expect(calls).toBe(2);
+  });
+
+  it('takes timeout and retries from the options', async () => {
+    let calls = 0;
+    const fetch = async () => {
+      calls++;
+      return new Response('<html>busy</html>', { status: 503 });
+    };
+    await expect(
+      getCraftPreview(url, { endpoint: 'https://cms.test/api', retries: 0, timeout: undefined, fetch: fetch as never }),
+    ).rejects.toThrow();
+    expect(calls).toBe(1);
+  });
+});

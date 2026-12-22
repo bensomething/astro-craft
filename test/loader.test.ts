@@ -1,7 +1,7 @@
 import { z } from 'astro/zod';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CraftGraphQLError, createCraftClient } from '../src/client.js';
-import { buildSchema, craftLoader } from '../src/loader.js';
+import { buildCountQuery, buildSchema, craftLoader, deepLoose } from '../src/loader.js';
 
 function entry(id: number, site = 'default') {
   return {
@@ -125,6 +125,73 @@ describe('craftLoader', () => {
     expect(data.size).toBe(0);
   });
 
+  /** A fake Craft that serves `all` but says `count` entries match. */
+  function countingCraft(all: ReturnType<typeof entry>[], count: number) {
+    const queries: string[] = [];
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      queries.push(body.query);
+      if (body.query.includes('entryCount')) return jsonResponse({ data: { entryCount: count } });
+      const { limit, offset } = body.variables;
+      return jsonResponse({ data: { entries: all.slice(offset, offset + limit) } });
+    });
+    return { fetch: fetch as unknown as typeof globalThis.fetch, queries };
+  }
+
+  it('passes verifyCount when Craft agrees on the number', async () => {
+    const { ctx, data } = fakeContext();
+    const craft = countingCraft([entry(1), entry(2), entry(3)], 3);
+    await craftLoader({ endpoint: 'x', section: 'news', pageSize: 2, verifyCount: true, fetch: craft.fetch }).load(ctx);
+    expect(data.size).toBe(3);
+    expect(craft.queries.at(-1)).toBe('query CraftLoaderCount($section: [String]) { entryCount(section: $section) }');
+  });
+
+  it('keeps the collection when verifyCount finds entries missing', async () => {
+    const { ctx, data } = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft([entry(1), entry(2), entry(3)]).fetch }).load(ctx);
+    const load = craftLoader({ endpoint: 'x', verifyCount: true, fetch: countingCraft([entry(1), entry(2)], 3).fetch }).load(ctx);
+    await expect(load).rejects.toThrow(/Craft says 3 entries match, but the loader received 2/);
+    expect([...data.keys()]).toEqual(['1', '2', '3']);
+  });
+
+  it("doesn't ask for a count without verifyCount", async () => {
+    const { ctx } = fakeContext();
+    const craft = countingCraft([entry(1)], 99);
+    await craftLoader({ endpoint: 'x', fetch: craft.fetch }).load(ctx);
+    expect(craft.queries.some((q) => q.includes('entryCount'))).toBe(false);
+  });
+
+  it('builds the count query with only the filters given', () => {
+    expect(buildCountQuery({})).toBe('query CraftLoaderCount { entryCount }');
+    expect(buildCountQuery({ section: 'news', site: '*' })).toBe(
+      'query CraftLoaderCount($section: [String], $site: [String]) { entryCount(section: $section, site: $site) }',
+    );
+  });
+
+  it("loads every entry when Craft's maxGraphqlResults caps pages below pageSize", async () => {
+    const all = Array.from({ length: 7 }, (_, i) => entry(i + 1));
+    const offsets: number[] = [];
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const { offset, limit } = JSON.parse(String(init?.body)).variables;
+      offsets.push(offset);
+      return jsonResponse({ data: { entries: all.slice(offset, offset + Math.min(limit, 3)) } });
+    });
+    const { ctx, data, logger } = fakeContext();
+    await craftLoader({ endpoint: 'x', pageSize: 100, fetch: fetch as never }).load(ctx);
+    expect(data.size).toBe(7);
+    expect(offsets).toEqual([0, 3, 6]);
+    expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/at most 3 entries per request.*maxGraphqlResults/));
+  });
+
+  it('asks once more when the first page is short, in case Craft capped it', async () => {
+    const craft = fakeCraft([entry(1), entry(2)]);
+    const { ctx, data, logger } = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: craft.fetch }).load(ctx);
+    expect(data.size).toBe(2);
+    expect(craft.calls.map((c) => c.variables.offset)).toEqual([0, 2]);
+    expect(logger.info).not.toHaveBeenCalledWith(expect.stringMatching(/maxGraphqlResults/));
+  });
+
   it('fails clearly without an endpoint', async () => {
     const { ctx } = fakeContext();
     const before = process.env.CRAFT_GRAPHQL_ENDPOINT;
@@ -141,6 +208,32 @@ describe('craftLoader schema with query and fields', () => {
   it('keeps what query selects, where the generated schema used to strip it', () => {
     const loader = craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }' });
     expect(loader.schema.parse(loaded)).toMatchObject({ summary: 'Hi', thumb: [{ url: 'https://cdn.test/a.webp' }] });
+  });
+
+  // From a reproduction sent by a beta tester: extra fields on a Matrix block's relations.
+  const asset = z.object({ id: z.string() });
+  const slide = z.object({ image: z.array(asset), film: z.array(asset).nullable().optional() });
+  const project = { typeName: 'project_Entry', fragment: 'gallery { image { id } film { id } }', fields: z.object({ gallery: z.array(slide) }) } as const;
+  const withGallery = {
+    ...entry(2), __typename: 'project_Entry', status: 'live',
+    gallery: [{ image: [{ id: '2', checksum: 'abc' }], film: [{ id: '3', polymedia: { providerId: 'p' } }] }],
+  };
+  const extraQuery = '... on project_Entry { status gallery { image { checksum } film { polymedia { providerId } } } }';
+
+  it('keeps what query selects inside nested fields too', () => {
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [project, newsEntry], query: extraQuery });
+    expect(loader.schema.parse(withGallery)).toEqual(withGallery);
+  });
+
+  it('still validates the nested fields it keeps extras in', () => {
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [project], query: extraQuery });
+    expect(() => loader.schema.parse({ ...withGallery, gallery: [{ image: [{ id: 2 }] }] })).toThrow();
+  });
+
+  it('strips nothing it was asked for, and adds nothing, without a query', () => {
+    const loader = craftLoader({ endpoint: 'x', entryTypes: [project] });
+    const parsed = loader.schema.parse(withGallery) as { gallery: Array<{ image: object[] }> };
+    expect(parsed.gallery[0]!.image[0]).toEqual({ id: '2' });
   });
 
   it('validates and types what query selects when fields describes it', () => {
@@ -206,6 +299,28 @@ describe('craftLoader schema with query and fields', () => {
     const { ctx } = fakeContext();
     await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }', allowEmpty: true, fetch: craft.fetch }).load(ctx);
     expect(craft.calls[0]!.query).toContain('... on news_Entry { summary } thumb: image { url }');
+  });
+});
+
+describe('deepLoose', () => {
+  it('keeps extra keys inside Matrix blocks and still tells block types apart', () => {
+    const blocks = z.array(z.discriminatedUnion('__typename', [
+      z.object({ __typename: z.literal('quote_Entry'), quote: z.string() }),
+      z.object({ __typename: z.literal('image_Entry'), image: z.array(z.object({ id: z.string() })).nullable() }),
+    ]));
+    const loose = deepLoose(z.object({ blocks }));
+    const data = { blocks: [
+      { __typename: 'quote_Entry', quote: 'Hi', by: 'Ben' },
+      { __typename: 'image_Entry', image: [{ id: '1', checksum: 'abc' }] },
+    ] };
+    expect(loose.parse(data)).toEqual(data);
+    expect(() => loose.parse({ blocks: [{ __typename: 'quote_Entry', quote: 1 }] })).toThrow();
+    expect(() => loose.parse({ blocks: [{ __typename: 'video_Entry' }] })).toThrow();
+  });
+
+  it('leaves refined objects as they are, so their checks still run', () => {
+    const refined = z.object({ a: z.string() }).refine((v) => v.a !== 'no');
+    expect(() => deepLoose(z.object({ r: refined })).parse({ r: { a: 'no' } })).toThrow();
   });
 });
 

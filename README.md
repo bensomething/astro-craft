@@ -105,6 +105,8 @@ https://example.com/preview?id={canonicalId}&site={site.handle}
 
 Use `id={canonicalId}` rather than `uri={uri}`: a draft that changes the slug has a URI the published entry doesn't, so it can't be found by URI. `getCraftPreview` returns `null` when the request has no preview token. It throws a `CraftPreviewError` when the token has expired or the entry can't be found.
 
+Previews give up sooner than builds: a 10 second timeout and one retry, since an editor is watching the pane. Pass `timeout` and `retries` to change them.
+
 Craft's preview token goes to the GraphQL API in an `X-Craft-Token` header, which keeps it out of URLs and logs. If you changed Craft's `tokenParam`, pass the same name as `tokenParam`.
 
 ## Hosting
@@ -227,12 +229,13 @@ The dev server then answers only on `https://localhost:4321`. Typing `localhost:
 | `query` | none | Extra GraphQL selection for fields you write by hand. See [Fields you write by hand](#fields-you-write-by-hand) |
 | `fields` | none | Zod shape for what `query` selects, so those fields are validated and typed |
 | `orderBy` | `elements.id ASC` | Ordering used while paging |
-| `pageSize` | `100` | Entries per request |
+| `pageSize` | `100` | Entries per request. If Craft's `maxGraphqlResults` setting is lower, Craft returns fewer and the loader keeps paging until it has them all |
 | `includeNested` | `false` | Also load nested entries (Matrix blocks). They have no section, so they only appear when `section` isn't set, and their `sectionHandle` is `null` |
 | `allowEmpty` | `false` | Let the collection end up empty. By default, if Craft returns no entries the build fails and the last content is kept, so a wrong handle or a bad database restore can't publish a blank site |
 | `timeout` | `30000` | Milliseconds to wait for each request |
 | `retries` | `3` | Extra tries after a dropped connection, a timeout or a 429, 502, 503 or 504, such as a Craft that's waking up. GraphQL errors aren't retried |
 | `retryDelay` | `1000` | Milliseconds before the first retry; each one after waits twice as long |
+| `verifyCount` | `false` | After loading, check Craft's `entryCount` for the same filters and fail if the loader received a different number, keeping the last content. Catches a collection that comes back short. Costs one more request, and a save during the sync can fail the build |
 | `getId` | entry ID | Custom store key |
 
 Without `entryTypes`, each entry has the base fields (`id`, `uid`, `title`, `slug`, `uri`, `url`, `typeHandle`, `sectionHandle`, `siteHandle`, `siteId`, `postDate`, `dateUpdated`) plus whatever `query` selects, unvalidated.
@@ -254,7 +257,7 @@ craftLoader({
 
 `entry.data.thumb` is then validated and typed. `query` is added to every entry, so select a field only one entry type has inside `... on news_Entry { }`, and make its `fields` schema optional.
 
-Anything `query` selects that `fields` doesn't describe is still kept on the entry, but unvalidated and left out of its type. `getCraftPreview` takes the same `query` and `fields`, so a preview has the same shape as a collection entry.
+Anything `query` selects that `fields` doesn't describe is still kept on the entry, at any depth (an extra field on a Matrix block's related asset, say), but unvalidated and left out of its type. To type a nested extra, extend that part of the schema in `fields`. `getCraftPreview` takes the same `query` and `fields`, so a preview has the same shape as a collection entry.
 
 ## Generator options
 

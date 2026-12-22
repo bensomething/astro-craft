@@ -33,7 +33,10 @@ export interface CraftLoaderOptions extends Partial<CraftClientOptions> {
   fields?: z.ZodRawShape;
   /** Craft `orderBy` used while paging. Keep it stable so pages don't overlap. */
   orderBy?: string;
-  /** Entries fetched per request. Default 100. */
+  /**
+   * Entries fetched per request. Default 100. If Craft's `maxGraphqlResults` setting is lower,
+   * Craft returns fewer and the loader pages on until it has them all.
+   */
   pageSize?: number;
   /**
    * Also load nested entries (Matrix blocks and other entries owned by a field). They have no
@@ -47,6 +50,14 @@ export interface CraftLoaderOptions extends Partial<CraftClientOptions> {
    * or a bad database restore can't publish a blank site.
    */
   allowEmpty?: boolean;
+  /**
+   * After loading, ask Craft how many entries match (its `entryCount` query, with the same
+   * filters) and fail if the loader received a different number, keeping the previous content.
+   * Catches a collection that comes back short, such as entries added or deleted while it pages
+   * through. Costs one more request, and a save made during the sync can fail a build that would
+   * have been fine. Default false.
+   */
+  verifyCount?: boolean;
   /** Store key for an entry. Default: the entry ID, prefixed with the site handle when loading several sites. */
   getId?: (entry: CraftEntryData) => string;
 }
@@ -112,10 +123,54 @@ export interface BuildSchemaOptions {
   /** Fields from the loader's `fields` option, added to every entry type. */
   fields?: z.ZodRawShape;
   /**
-   * Keep keys the schema doesn't describe. On when the loader has a `query`: Zod strips unknown
-   * keys, so without this whatever `query` selects beyond `fields` would vanish without a word.
+   * Keep keys the schema doesn't describe, at every level. On when the loader has a `query`: Zod
+   * strips unknown keys, so without this whatever `query` selects beyond `fields`, such as an extra
+   * field on a Matrix block's related asset, would vanish without a word.
    */
   loose?: boolean;
+}
+
+/**
+ * The same schema with every object in it keeping unknown keys, however deeply nested: inside
+ * arrays, optional and nullable values, and unions (Matrix blocks). Generated and hand-written
+ * schemas alike. Goes by Zod's own type tags, not `instanceof`, so a schema built with another
+ * copy of Zod works too. Anything it doesn't know how to rebuild (refined objects, lazy schemas,
+ * pipes) is left as it is.
+ */
+export function deepLoose(schema: z.ZodType, seen = new Map<z.ZodType, z.ZodType>()): z.ZodType {
+  const done = seen.get(schema);
+  if (done) return done;
+  const def = (schema as unknown as { _zod: { def: Record<string, unknown> & { type: string } } })._zod.def;
+  let result: z.ZodType = schema;
+  switch (def.type) {
+    case 'object': {
+      const object = schema as z.ZodObject;
+      if (def.checks && (def.checks as unknown[]).length) break; // refined: rebuilding would drop it
+      const shape = Object.fromEntries(
+        Object.entries(object.shape).map(([key, value]) => [key, deepLoose(value as z.ZodType, seen)]),
+      );
+      result = z.looseObject(shape);
+      break;
+    }
+    case 'array':
+      result = z.array(deepLoose(def.element as z.ZodType, seen));
+      break;
+    case 'optional':
+      result = deepLoose(def.innerType as z.ZodType, seen).optional();
+      break;
+    case 'nullable':
+      result = deepLoose(def.innerType as z.ZodType, seen).nullable();
+      break;
+    case 'union': {
+      const options = (def.options as z.ZodType[]).map((o) => deepLoose(o, seen));
+      result = typeof def.discriminator === 'string'
+        ? z.discriminatedUnion(def.discriminator, options as [z.ZodObject, ...z.ZodObject[]])
+        : z.union(options as [z.ZodType, ...z.ZodType[]]);
+      break;
+    }
+  }
+  seen.set(schema, result);
+  return result;
 }
 
 /** buildSchema's options for a loader's (or preview's) `query` and `fields`. */
@@ -123,17 +178,30 @@ export function schemaOptions(options: { query?: string; fields?: z.ZodRawShape 
   return { fields: options.fields, loose: !!options.query?.trim() };
 }
 
+/** The `entryCount` query for the same filters as buildEntriesQuery. */
+export function buildCountQuery(options: CraftLoaderOptions): string {
+  const names = (['section', 'type', 'site'] as const).filter((name) => options[name] !== undefined);
+  const vars = names.map((name) => `$${name}: [String]`);
+  const args = names.map((name) => `${name}: $${name}`);
+  const signature = vars.length ? `(${vars.join(', ')})` : '';
+  const call = args.length ? `(${args.join(', ')})` : '';
+  return `query CraftLoaderCount${signature} { entryCount${call} }`;
+}
+
 export function buildSchema(
   entryTypes: readonly CraftEntryType[] = [],
   { fields = {}, loose = false }: BuildSchemaOptions = {},
 ): z.ZodType {
-  if (entryTypes.length === 0) return z.looseObject({ ...baseEntrySchema.shape, ...fields });
+  if (entryTypes.length === 0) {
+    const schema = z.looseObject({ ...baseEntrySchema.shape, ...fields });
+    return loose ? deepLoose(schema) : schema;
+  }
   const variants = entryTypes.map((t) => {
     const variant = baseEntrySchema
       .extend({ __typename: z.literal(t.typeName) })
       .extend(t.fields.shape)
       .extend(fields);
-    return loose ? variant.loose() : variant;
+    return loose ? (deepLoose(variant) as typeof variant) : variant;
   });
   if (variants.length === 1) return variants[0]!;
   return z.discriminatedUnion('__typename', variants as [typeof variants[0], ...typeof variants]);
@@ -145,8 +213,9 @@ export function buildSchema(
  * the content config changes, not when a loader package does.
  *
  * 2: `query` fields are kept instead of stripped.
+ * 3: ...at every level, not only the top.
  */
-const DIGEST_VERSION = 2;
+const DIGEST_VERSION = 3;
 
 function toList(value: string | string[] | undefined): string[] | undefined {
   return value === undefined ? undefined : Array.isArray(value) ? value : [value];
@@ -192,8 +261,16 @@ export function craftLoader<const T extends readonly CraftEntryType[] = [], F ex
 
       const seen = new Set<string>();
       let changed = 0;
-      for (let offset = 0; ; offset += pageSize) {
+      let received = 0;
+      // Craft's maxGraphqlResults setting quietly caps every page below pageSize, so a short page
+      // doesn't mean the end. Page on until one comes back empty or shorter than the longest so far.
+      let longest = 0;
+      let capped = false;
+      for (let offset = 0; ; ) {
         const { entries } = await client<{ entries: CraftEntryData[] }>(query, { ...variables, offset });
+        if (entries.length === 0) break;
+        if (entries.length < pageSize && offset > 0 && entries.length === longest) capped = true;
+        received += entries.length;
         for (const entry of entries) {
           if (entry.sectionHandle === null && !options.includeNested) {
             nested++;
@@ -211,7 +288,15 @@ export function craftLoader<const T extends readonly CraftEntryType[] = [], F ex
           const digest = generateDigest(digestPrefix + JSON.stringify(data));
           if (store.set({ id, data, digest })) changed++;
         }
-        if (entries.length < pageSize) break;
+        offset += entries.length;
+        if (entries.length < longest) break;
+        longest = Math.max(longest, entries.length);
+      }
+      if (capped) {
+        logger.info(
+          `Craft returned at most ${longest} entries per request, fewer than pageSize (${pageSize}), ` +
+            'probably because of its maxGraphqlResults setting. All pages were still loaded.',
+        );
       }
 
       if (seen.size === 0 && !options.allowEmpty) {
@@ -224,6 +309,18 @@ export function craftLoader<const T extends readonly CraftEntryType[] = [], F ex
             'Check the handles and that the GraphQL schema can read them, or set allowEmpty: true ' +
             'if an empty collection is expected.',
         );
+      }
+
+      if (options.verifyCount) {
+        const { section, type, site } = variables;
+        const { entryCount } = await client<{ entryCount: number }>(buildCountQuery(options), { section, type, site });
+        if (entryCount !== received) {
+          throw new Error(
+            `Craft says ${entryCount} entries match, but the loader received ${received}, so the ` +
+              'collection was left as it was. Entries may have been added or deleted during the sync: ' +
+              'try again, or turn off verifyCount.',
+          );
+        }
       }
 
       let removed = 0;

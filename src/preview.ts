@@ -41,6 +41,15 @@ export interface CraftPreview<E> {
   isLivePreview: boolean;
 }
 
+/** Preview's own defaults: a pane left blank for 30 seconds looks broken. */
+const PREVIEW_TIMEOUT = 10_000;
+const PREVIEW_RETRIES = 1;
+
+/** The options without keys set to undefined, so they don't override the defaults before them. */
+function definedOnly<T extends object>(options: T): T {
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T;
+}
+
 export class CraftPreviewError extends Error {
   constructor(message: string) {
     super(message);
@@ -102,7 +111,10 @@ export async function getCraftPreview<const T extends readonly CraftEntryType[] 
     throw new CraftPreviewError('getCraftPreview needs an endpoint: pass `endpoint` or set CRAFT_GRAPHQL_ENDPOINT.');
   }
   const client = createCraftClient({
-    ...options,
+    // An editor is watching the preview pane, so give up sooner than a build would.
+    timeout: PREVIEW_TIMEOUT,
+    retries: PREVIEW_RETRIES,
+    ...definedOnly(options),
     endpoint,
     token: options.token ?? process.env.CRAFT_GRAPHQL_TOKEN,
     // The header, not the query param, so the token stays out of URLs and server logs.
