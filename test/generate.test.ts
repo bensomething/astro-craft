@@ -28,7 +28,9 @@ describe('describeEntryTypes', () => {
 
   it('gives asset relations a fixed selection', () => {
     const artist = describeEntryTypes(schema, { include: ['artist'] })[0]!;
-    expect(artist.fragment).toContain('image { id uid title slug uri url kind filename alt width height mimeType }');
+    expect(artist.fragment).toContain('image { id uid title slug uri url kind filename alt width height mimeType dateModified focalPoint }');
+    expect(artist.schema).toContain('dateModified: z.string().nullable()');
+    expect(artist.schema).toContain('focalPoint: z.array(z.number().nullable()).nullable()');
   });
 
   it('selects Matrix blocks through EntryInterface so they keep their type handle', () => {

@@ -229,6 +229,10 @@ The dev server then answers only on `https://localhost:4321`. Typing `localhost:
 | `orderBy` | `elements.id ASC` | Ordering used while paging |
 | `pageSize` | `100` | Entries per request |
 | `includeNested` | `false` | Also load nested entries (Matrix blocks). They have no section, so they only appear when `section` isn't set, and their `sectionHandle` is `null` |
+| `allowEmpty` | `false` | Let the collection end up empty. By default, if Craft returns no entries the build fails and the last content is kept, so a wrong handle or a bad database restore can't publish a blank site |
+| `timeout` | `30000` | Milliseconds to wait for each request |
+| `retries` | `3` | Extra tries after a dropped connection, a timeout or a 429, 502, 503 or 504, such as a Craft that's waking up. GraphQL errors aren't retried |
+| `retryDelay` | `1000` | Milliseconds before the first retry; each one after waits twice as long |
 | `getId` | entry ID | Custom store key |
 
 Without `entryTypes`, each entry has the base fields (`id`, `uid`, `title`, `slug`, `uri`, `url`, `typeHandle`, `sectionHandle`, `siteHandle`, `siteId`, `postDate`, `dateUpdated`) plus whatever `query` selects, unvalidated.
@@ -268,7 +272,7 @@ astro-craft generate [--endpoint <url>] [--token <token>] [--schema <file>]
 
 - Plain fields, dropdowns, dates, numbers, lightswitches: as-is.
 - Structured values (link fields, tables, CKEditor, plugin objects): their fields, up to three levels deep.
-- Relations (entries, assets, categories, users): a fixed set of element fields (`id`, `title`, `slug`, `uri`, `url`, and `alt`/`width`/`height`/`kind` for assets). Nested relations aren't followed.
+- Relations (entries, assets, categories, users): a fixed set of element fields (`id`, `title`, `slug`, `uri`, `url`, and `alt`/`width`/`height`/`kind`/`dateModified`/`focalPoint` for assets). Replacing an asset's file under the same name changes its `dateModified`, so the entry counts as changed and image caches can tell. Nested relations aren't followed.
 - Matrix (and CKEditor nested entries): every block gets `__typename`, its element fields (`id`, `title`, `typeHandle`…) and its own entry type's fields. The Zod schema is a union on `__typename`, so checking it narrows the block's type:
 
   ```astro

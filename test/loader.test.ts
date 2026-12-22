@@ -105,9 +105,24 @@ describe('craftLoader', () => {
   it('sends the token as a bearer header', async () => {
     const craft = fakeCraft([]);
     const { ctx } = fakeContext();
-    await craftLoader({ endpoint: 'x', token: 'secret', fetch: craft.fetch }).load(ctx);
+    await craftLoader({ endpoint: 'x', token: 'secret', allowEmpty: true, fetch: craft.fetch }).load(ctx);
     const init = (craft.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1] as RequestInit;
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer secret');
+  });
+
+  it('keeps the collection when Craft returns no entries', async () => {
+    const { ctx, data } = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft([entry(1), entry(2)]).fetch }).load(ctx);
+    const load = craftLoader({ endpoint: 'x', section: 'nwes', fetch: fakeCraft([]).fetch }).load(ctx);
+    await expect(load).rejects.toThrow(/no entries for section: nwes.*allowEmpty/);
+    expect([...data.keys()]).toEqual(['1', '2']);
+  });
+
+  it('empties the collection with allowEmpty', async () => {
+    const { ctx, data } = fakeContext();
+    await craftLoader({ endpoint: 'x', fetch: fakeCraft([entry(1)]).fetch }).load(ctx);
+    await craftLoader({ endpoint: 'x', allowEmpty: true, fetch: fakeCraft([]).fetch }).load(ctx);
+    expect(data.size).toBe(0);
   });
 
   it('fails clearly without an endpoint', async () => {
@@ -189,8 +204,57 @@ describe('craftLoader schema with query and fields', () => {
   it('sends the query with the entry type fragments', async () => {
     const craft = fakeCraft([]);
     const { ctx } = fakeContext();
-    await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }', fetch: craft.fetch }).load(ctx);
+    await craftLoader({ endpoint: 'x', entryTypes: [newsEntry], query: 'thumb: image { url }', allowEmpty: true, fetch: craft.fetch }).load(ctx);
     expect(craft.calls[0]!.query).toContain('... on news_Entry { summary } thumb: image { url }');
+  });
+});
+
+describe('createCraftClient retries', () => {
+  const ok = () => jsonResponse({ data: { ping: true } });
+  const fast = { endpoint: 'https://cms.test/api', retryDelay: 1 };
+
+  it('tries again while Craft is waking up', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('<html>waking</html>', { status: 503 }))
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause: new Error('ECONNRESET') }))
+      .mockResolvedValueOnce(ok());
+    const query = createCraftClient({ ...fast, fetch: fetch as never });
+    await expect(query('{ ping }')).resolves.toEqual({ ping: true });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("doesn't look like a bundle of build errors to Astro", async () => {
+    const fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+    const error = await createCraftClient({ ...fast, retries: 0, fetch: fetch as never })('{ ping }').catch((e) => e);
+    expect(error).toBeInstanceOf(CraftGraphQLError);
+    expect('errors' in error).toBe(false);
+  });
+
+  it('gives up after the last retry and says why', async () => {
+    const fetch = vi.fn(async () => new Response('<html>busy</html>', { status: 503 }));
+    const query = createCraftClient({ ...fast, retries: 2, fetch: fetch as never });
+    await expect(query('{ ping }')).rejects.toThrow(/503.*may be down or still starting up; tried 3 times/);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports a connection that never works', async () => {
+    const fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: new Error('ECONNREFUSED') }));
+    const query = createCraftClient({ ...fast, retries: 1, fetch: fetch as never });
+    await expect(query('{ ping }')).rejects.toThrow("Couldn't reach Craft at https://cms.test/api (ECONNREFUSED) after 2 tries.");
+  });
+
+  it('times out a request that hangs', async () => {
+    const fetch = vi.fn((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason))));
+    const query = createCraftClient({ ...fast, timeout: 20, retries: 0, fetch: fetch as never });
+    await expect(query('{ ping }')).rejects.toThrow(/no answer within 20ms/);
+  });
+
+  it("doesn't retry GraphQL errors or other statuses", async () => {
+    const fetch = vi.fn(async () => jsonResponse({ errors: [{ message: 'Invalid token' }] }, 400));
+    const query = createCraftClient({ ...fast, fetch: fetch as never });
+    await expect(query('{ ping }')).rejects.toThrow(/Invalid token/);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -41,6 +41,12 @@ export interface CraftLoaderOptions extends Partial<CraftClientOptions> {
    * part of the entry that owns them.
    */
   includeNested?: boolean;
+  /**
+   * Let the collection end up empty. Default false: when Craft returns no entries the build
+   * fails and the previous content is kept, so a wrong section handle, a token without access,
+   * or a bad database restore can't publish a blank site.
+   */
+  allowEmpty?: boolean;
   /** Store key for an entry. Default: the entry ID, prefixed with the site handle when loading several sites. */
   getId?: (entry: CraftEntryData) => string;
 }
@@ -206,6 +212,18 @@ export function craftLoader<const T extends readonly CraftEntryType[] = [], F ex
           if (store.set({ id, data, digest })) changed++;
         }
         if (entries.length < pageSize) break;
+      }
+
+      if (seen.size === 0 && !options.allowEmpty) {
+        const filters = (['section', 'type', 'site'] as const)
+          .filter((name) => options[name] !== undefined)
+          .map((name) => `${name}: ${toList(options[name])!.join(', ')}`);
+        const asked = filters.length ? ` for ${filters.join('; ')}` : '';
+        throw new Error(
+          `Craft returned no entries${asked}, so the collection was left as it was. ` +
+            'Check the handles and that the GraphQL schema can read them, or set allowEmpty: true ' +
+            'if an empty collection is expected.',
+        );
       }
 
       let removed = 0;

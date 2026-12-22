@@ -50,6 +50,10 @@ const ELEMENT_RELATION_FIELDS = [
   'width',
   'height',
   'mimeType',
+  // Assets: a file replaced under the same name changes dateModified, so the entry's digest
+  // changes and image caches notice. focalPoint is for responsive crops.
+  'dateModified',
+  'focalPoint',
   'fullName',
   'handle',
 ];

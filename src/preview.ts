@@ -118,7 +118,7 @@ export async function getCraftPreview<const T extends readonly CraftEntryType[] 
     }));
   } catch (error) {
     // Craft answers an unknown or expired token with an HTML "400 Invalid token" page.
-    if (error instanceof CraftGraphQLError && error.status === 400 && !error.errors.length) {
+    if (error instanceof CraftGraphQLError && error.status === 400 && !error.graphqlErrors.length) {
       throw new CraftPreviewError(
         'Craft rejected the preview token: it is invalid or has expired. Open the preview again from Craft.',
       );
